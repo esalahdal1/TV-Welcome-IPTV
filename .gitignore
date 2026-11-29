@@ -13,6 +13,7 @@ scripts/channel1_media/
 scripts/apk_dist/
 scripts/app_repo/
 scripts/backups/
+scripts/.android/
 android/keystore/
 .agents/rules/local-ops.md
 .ai_local_*

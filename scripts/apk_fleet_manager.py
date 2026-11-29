@@ -275,6 +275,19 @@ def find_adb_bin() -> str:
     return ""
 
 
+_ADB_HOME_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".android")
+try:
+    os.makedirs(_ADB_HOME_DIR, exist_ok=True)
+except OSError:
+    _ADB_HOME_DIR = tempfile.gettempdir()
+
+
+def set_adb_home(path: str) -> None:
+    global _ADB_HOME_DIR
+    os.makedirs(path, exist_ok=True)
+    _ADB_HOME_DIR = path
+
+
 def normalize_adb_target(ip: str) -> str:
     clean = str(ip or "").strip()
     if not clean:
@@ -289,8 +302,15 @@ def run_adb(args: list, timeout: int = 25) -> tuple:
     if not adb:
         return 127, "", "أداة ADB غير مثبّتة على السيرفر"
     try:
+        os.makedirs(_ADB_HOME_DIR, exist_ok=True)
+        adb_home_parent = os.path.dirname(_ADB_HOME_DIR)
+        env = dict(os.environ)
+        env["HOME"] = adb_home_parent
+        env["ANDROID_SDK_HOME"] = adb_home_parent
+        env["ANDROID_USER_HOME"] = _ADB_HOME_DIR
         proc = subprocess.run(
             [adb] + args,
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,
