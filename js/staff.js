@@ -839,7 +839,7 @@
             return '<div class="fleet-app-card' + (hasWarn ? ' has-outdated' : '') + '">' +
                 '<div class="staff-screen-head">' +
                 '<div class="fleet-app-title">' + escapeHtml(a.name_ar) + '</div>' +
-                '<span class="staff-tv-pill' + (hasWarn ? '' : ' is-online') + '">' +
+                '<span class="staff-tv-pill' + (hasWarn ? ' is-warn' : ' is-online') + '">' +
                 escapeHtml(fleet.uptodate + ' / ' + fleet.total_tvs + ' محدّث') + '</span>' +
                 '</div>' +
                 '<div class="fleet-app-meta">' + repoText + goldenLine +

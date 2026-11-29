@@ -2403,6 +2403,12 @@ body.is-mobile-mode {
     border: 1px solid rgba(148, 163, 184, 0.24);
 }
 
+.staff-tv-pill.is-warn {
+    background: rgba(251, 191, 36, 0.16);
+    color: #fcd34d;
+    border: 1px solid rgba(251, 191, 36, 0.42);
+}
+
 .staff-remote-bar {
     display: flex;
     flex-wrap: wrap;
@@ -2670,11 +2676,29 @@ body.is-mobile-mode {
     flex-wrap: wrap;
 }
 
+.staff-fleet-toolbar input,
+.staff-lobby-add input {
+    height: 42px;
+    padding: 0 12px;
+    border-radius: 11px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(2, 6, 23, 0.72);
+    color: var(--text);
+    font-family: 'Cairo', sans-serif;
+    font-size: 14px;
+}
+
 .fleet-test-row select {
     flex: 1;
     min-width: 140px;
-    padding: 6px 8px;
-    font-size: 12px;
+    height: 36px;
+    padding: 0 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(2, 6, 23, 0.78);
+    color: var(--text);
+    font-family: 'Cairo', sans-serif;
+    font-size: 12.5px;
 }
 
 .fleet-job-results {
@@ -2714,6 +2738,12 @@ body.is-mobile-mode {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     gap: 8px;
+}
+
+.staff-geo-row .staff-field,
+.staff-geo-row input {
+    min-width: 0;
+    width: 100%;
 }
 
 .staff-check-row {
