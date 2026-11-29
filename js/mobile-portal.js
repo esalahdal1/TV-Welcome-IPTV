@@ -50,6 +50,8 @@
     async function loadHotelInfo() {
         var remote = await db.fetchHotelSettings();
         if (remote) {
+            state.hotel.hotelNameAr = remote.hotel_name_ar || state.hotel.hotelNameAr;
+            state.hotel.hotelNameEn = remote.hotel_name_en || state.hotel.hotelNameEn;
             state.hotel.wifiName = remote.wifi_name || state.hotel.wifiName;
             state.hotel.wifiPass = remote.wifi_pass || state.hotel.wifiPass;
             state.hotel.receptionExt = remote.reception_ext || state.hotel.receptionExt;
@@ -61,7 +63,7 @@
     async function loadHistory() {
         var listEl = $('mobHistoryList');
         if (!listEl || !state.verified) return;
-        var rows = await db.listRoomRequests(state.room);
+        var rows = await db.listRoomRequests(state.room, { pin: state.pin });
         var d = i18n.dict();
         if (!rows || rows.length === 0) {
             listEl.innerHTML = '<div class="mob-empty">' + escapeHtml(d.recentRequestsEmpty) + '</div>';
@@ -92,7 +94,7 @@
         var subEl = $('mobSubtitle');
         var badgeEl = $('mobRoomBadge');
         var guestEl = $('mobGuestGreeting');
-        if (brandEl) brandEl.innerText = d.hotelBrand;
+        if (brandEl) brandEl.innerText = lang === 'en' ? (state.hotel.hotelNameEn || d.hotelBrand) : (state.hotel.hotelNameAr || d.hotelBrand);
         if (subEl) subEl.innerText = m.subtitle;
         if (badgeEl) badgeEl.innerText = m.roomBadge + ' ' + state.room;
         if (guestEl) guestEl.innerText = state.guestName || d.defaultGuest;
@@ -141,7 +143,7 @@
                         statusEl.className = 'mob-status';
                         statusEl.innerText = d.servicesSending;
                     }
-                    var res = await db.insertGuestRequest(state.room, req.ar);
+                    var res = await db.insertGuestRequest(state.room, req.ar, { pin: state.pin });
                     btn.disabled = false;
                     if (res && res.error) {
                         if (statusEl) {
@@ -307,7 +309,9 @@
         state.verified = false;
         if (errEl && showErrorIfFailed) {
             errEl.style.display = 'block';
-            errEl.innerText = i18n.dict().mobile.pinInvalid;
+            errEl.innerText = (res && res.rateLimited && res.error && res.error.message)
+                ? res.error.message
+                : i18n.dict().mobile.pinInvalid;
         }
         renderMobilePortal();
         return false;

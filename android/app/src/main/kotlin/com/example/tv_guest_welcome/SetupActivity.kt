@@ -264,6 +264,8 @@ class SetupActivity : AppCompatActivity() {
         const val KEY_IS_CONFIGURED = "is_configured"
         const val KEY_PORTAL_URL = "portal_base_url"
         const val KEY_M3U_URL = "m3u_url"
+        const val KEY_TECH_PIN_HASH = "tech_pin_hash"
+        const val KEY_OFFLINE_CONFIG_JSON = "offline_config_json"
         const val DEFAULT_PORTAL_URL = ServerDiscovery.DEFAULT_SERVER_URL
 
         const val MODE_ROOM = "room"

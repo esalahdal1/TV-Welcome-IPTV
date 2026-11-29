@@ -15,6 +15,8 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
@@ -26,14 +28,19 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 class MainActivity : AppCompatActivity() {
@@ -265,7 +272,7 @@ class MainActivity : AppCompatActivity() {
                 val heldMs = if (backDownAtUptimeMs > 0L) (SystemClock.uptimeMillis() - backDownAtUptimeMs) else 0L
                 backDownAtUptimeMs = 0L
                 if (heldMs >= 900L) {
-                    showTechnicianMenu()
+                    verifyTechnicianPinThen { showTechnicianMenu() }
                     return true
                 }
                 if (dpadDownBlockedByWeb) {
@@ -286,7 +293,7 @@ class MainActivity : AppCompatActivity() {
 
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             if (event.keyCode == KeyEvent.KEYCODE_MENU || event.keyCode == KeyEvent.KEYCODE_INFO) {
-                showTechnicianMenu()
+                verifyTechnicianPinThen { showTechnicianMenu() }
                 return true
             }
             if (event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN && !dpadDownBlockedByWeb && isWelcomePageVisible()) {
@@ -330,6 +337,73 @@ class MainActivity : AppCompatActivity() {
         }
         webView.loadUrl(buildPrimaryWelcomeUrl())
         verifyCurrentOrDiscoverAsync()
+    }
+
+    private fun sha256Hex(text: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun fileSha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { fis ->
+            val buf = ByteArray(65536)
+            while (true) {
+                val n = fis.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun normalizeAsciiDigits(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw.trim()) {
+            when (ch) {
+                in '٠'..'٩' -> sb.append(('0'.code + (ch.code - '٠'.code)).toChar())
+                in '۰'..'۹' -> sb.append(('0'.code + (ch.code - '۰'.code)).toChar())
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun verifyTechnicianPinThen(onAuthorized: () -> Unit) {
+        val prefs = getSharedPreferences(SetupActivity.PREFS_TV, Context.MODE_PRIVATE)
+        val expectedHash = prefs.getString(SetupActivity.KEY_TECH_PIN_HASH, null)
+            ?.trim()
+            ?.takeIf { it.length == 64 }
+            ?: sha256Hex("2026")
+
+        val padPx = (18 * resources.displayMetrics.density).toInt()
+        val container = FrameLayout(this).apply {
+            setPadding(padPx, padPx / 2, padPx, padPx / 3)
+        }
+        val input = EditText(this).apply {
+            hint = "أدخل رمز الفني السري"
+            gravity = Gravity.CENTER
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        container.addView(input)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("دخول الفني والصيانة")
+            .setMessage("هذه القائمة محمية برمز الفني لمنع العبث بإعدادات الغرفة.")
+            .setView(container)
+            .setPositiveButton("دخول") { _, _ ->
+                val entered = normalizeAsciiDigits(input.text?.toString().orEmpty())
+                if (entered.isNotEmpty() && sha256Hex(entered) == expectedHash) {
+                    onAuthorized()
+                } else {
+                    Toast.makeText(this, "رمز الفني غير صحيح", Toast.LENGTH_LONG).show()
+                }
+            }
+            .setNegativeButton("إلغاء", null)
+            .create()
+        dlg.setOnShowListener { input.requestFocus() }
+        dlg.show()
     }
 
     private fun showTechnicianMenu() {
@@ -377,7 +451,9 @@ class MainActivity : AppCompatActivity() {
                 return
             }
             "setup" -> {
-                startActivity(Intent(this, SetupActivity::class.java))
+                verifyTechnicianPinThen {
+                    startActivity(Intent(this, SetupActivity::class.java))
+                }
                 return
             }
             "reload" -> {
@@ -501,7 +577,16 @@ class MainActivity : AppCompatActivity() {
         fun hasNativeMonitor(): Boolean = true
 
         @JavascriptInterface
-        fun getAppVersion(): String = "3.5"
+        fun getAppVersion(): String = "3.6"
+
+        @JavascriptInterface
+        fun getDeviceId(): String = TvMonitor.getOrCreateDeviceId(applicationContext)
+
+        @JavascriptInterface
+        fun getOfflineConfigJson(): String {
+            val prefs = getSharedPreferences(SetupActivity.PREFS_TV, Context.MODE_PRIVATE)
+            return prefs.getString(SetupActivity.KEY_OFFLINE_CONFIG_JSON, "").orEmpty()
+        }
 
         @JavascriptInterface
         fun installAppUpdate() {
@@ -709,6 +794,15 @@ class MainActivity : AppCompatActivity() {
                     .followSslRedirects(true)
                     .build()
 
+                val expectedSha = runCatching {
+                    val infoReq = Request.Builder().url("${activeBase}api/apk/info").build()
+                    client.newCall(infoReq).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use ""
+                        val obj = JSONObject(resp.body?.string().orEmpty())
+                        obj.optString("sha256", "").trim().lowercase()
+                    }
+                }.getOrDefault("")
+
                 val targetFile = File(cacheDir, "masaken-hotel.apk")
                 val tempFile = File(cacheDir, "masaken-hotel.apk.tmp")
 
@@ -723,7 +817,15 @@ class MainActivity : AppCompatActivity() {
                                     input.copyTo(output, 65536)
                                 }
                             }
-                            tempFile.length() > 100_000L
+                            if (tempFile.length() <= 100_000L) return@use false
+                            if (candidateUrl.startsWith(activeBase) && expectedSha.length == 64) {
+                                val actualSha = fileSha256Hex(tempFile).lowercase()
+                                if (actualSha != expectedSha) {
+                                    errorMessage = "فشل التحقق الأمني من ملف التحديث (SHA-256)"
+                                    return@use false
+                                }
+                            }
+                            true
                         }
                     }.getOrDefault(false)
 

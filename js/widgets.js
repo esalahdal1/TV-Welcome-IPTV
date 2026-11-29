@@ -9,6 +9,23 @@
     var lastWeatherCode = null;
     var lastWeatherTemp = null;
     var cachedPrayers = null;
+    var customPrayerHeader = null;
+
+    function getGeoSettings() {
+        var h = cfg.HOTEL_DEFAULTS;
+        try {
+            var stored = JSON.parse(global.localStorage.getItem('HOTEL_SETTINGS_CACHE') || 'null');
+            if (stored) {
+                return {
+                    city: stored.prayerCity || h.city,
+                    country: stored.prayerCountry || h.country,
+                    lat: Number(stored.lat) || h.lat,
+                    lon: Number(stored.lon) || h.lon
+                };
+            }
+        } catch (e) {}
+        return { city: h.city, country: h.country, lat: h.lat, lon: h.lon };
+    }
 
     function createParticles() {
         var container = global.document.getElementById('particles');
@@ -169,7 +186,7 @@
 
     async function fetchWeather() {
         if (await syncWidgetsFromServer()) return;
-        var h = cfg.HOTEL_DEFAULTS;
+        var h = getGeoSettings();
         var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + h.lat + '&longitude=' + h.lon + '&current=temperature_2m,weather_code&timezone=Asia%2FRiyadh';
         try {
             var resp = await global.fetch(url);
@@ -241,7 +258,14 @@
         if (!grid) return;
 
         var d = i18n.dict();
-        if (titleEl) titleEl.innerText = d.prayerHeader;
+        if (titleEl) {
+            var cityName = '';
+            try {
+                var st = JSON.parse(global.localStorage.getItem('HOTEL_SETTINGS_CACHE') || 'null');
+                if (st) cityName = i18n.getLang() === 'en' ? (st.prayerCity || '') : (st.cityNameAr ? String(st.cityNameAr).split('-')[0].trim() : '');
+            } catch (e) {}
+            titleEl.innerText = customPrayerHeader || (cityName ? (i18n.getLang() === 'en' ? ('Prayer Times — ' + cityName) : ('مواقيت الصلاة — ' + cityName)) : d.prayerHeader);
+        }
 
         var keys = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
         if (!cachedPrayers) {
@@ -303,7 +327,7 @@
             }
         } catch (e) {}
 
-        var h = cfg.HOTEL_DEFAULTS;
+        var h = getGeoSettings();
         var url = 'https://api.aladhan.com/v1/timingsByCity?city=' + encodeURIComponent(h.city) + '&country=' + encodeURIComponent(h.country) + '&method=4';
         try {
             var resp = await global.fetch(url);

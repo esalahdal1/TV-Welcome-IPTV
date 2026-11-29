@@ -13,6 +13,7 @@ import math
 import os
 import random
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -26,6 +27,10 @@ from datetime import datetime, timedelta, timezone
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+import apk_fleet_manager
+
 DB_PATH = os.path.join(SCRIPTS_DIR, "local_hotel_db.json")
 WIDGETS_CACHE_PATH = os.path.join(SCRIPTS_DIR, "widgets_cache.json")
 CACHED_M3U_PATH = os.path.join(SCRIPTS_DIR, "cached_channels.m3u")
@@ -37,10 +42,13 @@ os.makedirs(MEDIA_DIR, exist_ok=True)
 os.makedirs(CHANNEL1_DIR, exist_ok=True)
 os.makedirs(APK_DIR, exist_ok=True)
 
+fleet_mgr = apk_fleet_manager.AppFleetManager(SCRIPTS_DIR, APK_FILE_PATH)
+
 SERVICE_SIGNATURE = "masaken-tvip"
 DISCOVERY_UDP_PORT = 8898
 ONLINE_TTL_SEC = 45
 ALLOWED_TV_COMMANDS = {"reload", "open_tv", "open_portal", "stop_cast", "update_apk"}
+DEFAULT_TECH_PIN = "2026"
 DEFAULT_UPSTREAM_M3U = ""
 
 DEFAULT_HOTEL_CHANNELS = [
@@ -232,6 +240,18 @@ DEFAULT_SETTINGS = {
     "breakfast_hours": "07:00 - 10:30",
     "checkout_time": "14:00",
     "iptv_m3u_url": "",
+    "hotel_name_ar": "مَقَام — مساكن النزهة",
+    "hotel_name_en": "MAQAM — MASAKEN AL-NUZHA",
+    "company_name_ar": "مَقَام • شركة مساكن الرفاهية",
+    "company_name_en": "MAQAM TV • MASAKEN ALRAFAHYA",
+    "city_name_ar": "جدة - حي النزهة",
+    "city_name_en": "Jeddah - Al-Nuzha",
+    "prayer_city": "Jeddah",
+    "prayer_country": "Saudi Arabia",
+    "lat": "21.5433",
+    "lon": "39.1728",
+    "golden_tv_ip": "",
+    "auto_clear_apps_checkout": "0",
 }
 
 BLOCKED_PREFIXES = (
@@ -241,11 +261,14 @@ BLOCKED_PREFIXES = (
     "scripts/widgets_cache.json",
     "scripts/channel1_media/",
     "scripts/apk_dist/",
+    "scripts/app_repo/",
+    "scripts/backups/",
 )
 PUBLIC_URL = str(os.environ.get("TVIP_PUBLIC_URL") or "").strip().rstrip("/")
 MAX_MEDIA_BYTES = 150 * 1024 * 1024
 MAX_CHANNEL1_BYTES = 500 * 1024 * 1024
-MAX_APK_BYTES = 150 * 1024 * 1024
+MAX_APK_BYTES = 250 * 1024 * 1024
+MAX_LOGO_BYTES = 5 * 1024 * 1024
 ALLOWED_MEDIA_MIME = {
     "image/jpeg": ("image", ".jpg"),
     "image/jpg": ("image", ".jpg"),
@@ -280,7 +303,37 @@ widgets_lock = threading.Lock()
 tv_screens_lock = threading.Lock()
 tv_screens = {}
 tv_commands = {}
+rate_lock = threading.Lock()
+rate_buckets = {}
 RIYADH_TZ = timezone(timedelta(hours=3))
+
+
+def rate_limit_is_blocked(ip: str, bucket: str, max_hits: int, window_sec: int) -> tuple:
+    now_t = time.time()
+    key = (str(ip or "unknown"), bucket)
+    with rate_lock:
+        arr = [ts for ts in rate_buckets.get(key, []) if (now_t - ts) < window_sec]
+        rate_buckets[key] = arr
+        if len(arr) >= max_hits:
+            retry_after = max(1, int(window_sec - (now_t - arr[0])))
+            return True, retry_after
+    return False, 0
+
+
+def rate_limit_record(ip: str, bucket: str, window_sec: int, reset: bool = False) -> None:
+    now_t = time.time()
+    key = (str(ip or "unknown"), bucket)
+    with rate_lock:
+        if reset:
+            rate_buckets.pop(key, None)
+            return
+        arr = [ts for ts in rate_buckets.get(key, []) if (now_t - ts) < window_sec]
+        arr.append(now_t)
+        rate_buckets[key] = arr
+        if len(rate_buckets) > 2000:
+            stale = [k for k, v in rate_buckets.items() if not v or (now_t - v[-1]) > window_sec]
+            for k in stale[:500]:
+                rate_buckets.pop(k, None)
 
 
 def copy_default_channels() -> list:
@@ -387,11 +440,36 @@ def http_fetch_bytes(url: str, timeout: int = 8) -> bytes:
         return resp.read()
 
 
-def sync_server_caches_once(force_m3u: bool = False) -> None:
+def get_hotel_coords_and_city() -> tuple:
+    with db_lock:
+        data = load_db()
+        st = data.get("hotel_settings") or {}
+    city = str(st.get("prayer_city") or "Jeddah").strip() or "Jeddah"
+    country = str(st.get("prayer_country") or "Saudi Arabia").strip() or "Saudi Arabia"
+    try:
+        lat = float(st.get("lat") or 21.5433)
+    except ValueError:
+        lat = 21.5433
+    try:
+        lon = float(st.get("lon") or 39.1728)
+    except ValueError:
+        lon = 39.1728
+    return city, country, lat, lon
+
+
+def sync_server_caches_once(force_m3u: bool = False, force_widgets: bool = False) -> None:
     """Refresh server-cached prayer calendar, weather, and IPTV M3U when internet is reachable."""
     y, m, _d, today_str = riyadh_today()
+    city, country, lat, lon = get_hotel_coords_and_city()
+    loc_sig = f"{city}|{country}|{lat:.4f}|{lon:.4f}"
+
     with widgets_lock:
         cache = load_widgets_cache()
+
+    if force_widgets or cache.get("loc_sig") != loc_sig:
+        cache["prayers_by_date"] = {}
+        cache["weather"] = None
+        cache["loc_sig"] = loc_sig
 
     prayers_map = cache.get("prayers_by_date") or {}
     # Prune stale prayer dates older than 3 days before syncing
@@ -406,7 +484,7 @@ def sync_server_caches_once(force_m3u: bool = False) -> None:
             try:
                 url = (
                     f"https://api.aladhan.com/v1/calendarByCity/{yy}/{mm}"
-                    "?city=Jeddah&country=Saudi%20Arabia&method=4"
+                    f"?city={urllib.parse.quote(city)}&country={urllib.parse.quote(country)}&method=4"
                 )
                 doc = json.loads(http_fetch_bytes(url, timeout=8).decode("utf-8"))
                 for item in doc.get("data") or []:
@@ -427,7 +505,7 @@ def sync_server_caches_once(force_m3u: bool = False) -> None:
 
     try:
         w_url = (
-            "https://api.open-meteo.com/v1/forecast?latitude=21.5433&longitude=39.1728"
+            f"https://api.open-meteo.com/v1/forecast?latitude={lat:.4f}&longitude={lon:.4f}"
             "&current=temperature_2m,weather_code&timezone=Asia%2FRiyadh"
         )
         w_doc = json.loads(http_fetch_bytes(w_url, timeout=6).decode("utf-8"))
@@ -513,14 +591,47 @@ def get_apk_info_payload(data: dict = None) -> dict:
     size = os.path.getsize(APK_FILE_PATH)
     mtime_iso = datetime.fromtimestamp(os.path.getmtime(APK_FILE_PATH), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     meta = (data or {}).get("apk_info") or {}
+    sha = meta.get("sha256") or ""
+    vc = int(meta.get("version_code") or 0)
+    vn = meta.get("version_name") or ""
+    if not sha or not vc:
+        parsed = apk_fleet_manager.parse_apk_file(APK_FILE_PATH)
+        sha = parsed.get("sha256") or sha
+        vc = int(parsed.get("version_code") or vc or 0)
+        vn = parsed.get("version_name") or vn
     return {
         "ok": True,
         "available": size > 0,
         "size": size,
         "filename": meta.get("filename") or "masaken.apk",
+        "sha256": sha,
+        "version_code": vc,
+        "version_name": vn,
         "updated_at": meta.get("updated_at") or mtime_iso,
         "url": "/masaken.apk",
     }
+
+
+def start_backup_worker() -> None:
+    def worker():
+        while True:
+            try:
+                existing = fleet_mgr.list_db_backups()
+                need_now = not existing
+                if not need_now and existing:
+                    try:
+                        ts = datetime.strptime(existing[0]["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+                        need_now = (datetime.now(timezone.utc) - ts).total_seconds() >= 12 * 3600
+                    except Exception:
+                        need_now = True
+                if need_now and os.path.exists(DB_PATH):
+                    with db_lock:
+                        fleet_mgr.perform_db_backup(DB_PATH, reason="auto")
+            except Exception:
+                pass
+            time.sleep(3600)
+
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def start_udp_discovery_responder(http_port: int, udp_port: int = DISCOVERY_UDP_PORT) -> None:
@@ -556,7 +667,9 @@ def start_udp_discovery_responder(http_port: int, udp_port: int = DISCOVERY_UDP_
 def default_db() -> dict:
     return {
         "staff_pin_hash": sha256_hex("1234"),
+        "tech_pin_hash": sha256_hex(DEFAULT_TECH_PIN),
         "hotel_settings": dict(DEFAULT_SETTINGS),
+        "lobby_slides": [],
         "guests": {},
         "requests": [],
         "notifications": [],
@@ -584,7 +697,12 @@ def load_db() -> dict:
         if not isinstance(data, dict):
             raise ValueError("invalid db root")
         data.setdefault("staff_pin_hash", sha256_hex("1234"))
-        data.setdefault("hotel_settings", dict(DEFAULT_SETTINGS))
+        data.setdefault("tech_pin_hash", sha256_hex(DEFAULT_TECH_PIN))
+        hs = data.setdefault("hotel_settings", dict(DEFAULT_SETTINGS))
+        for k, v in DEFAULT_SETTINGS.items():
+            hs.setdefault(k, v)
+        if not isinstance(data.get("lobby_slides"), list):
+            data["lobby_slides"] = []
         data.setdefault("guests", {})
         data.setdefault("requests", [])
         data.setdefault("notifications", [])
@@ -720,7 +838,10 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, apikey, Range, X-File-Name")
+        self.send_header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Authorization, apikey, Range, X-File-Name, X-Staff-Pin, X-TV-Device",
+        )
         self.send_header("Access-Control-Expose-Headers", "Accept-Ranges, Content-Range, Content-Length")
         if self.path.startswith("/api/"):
             self.send_header("Cache-Control", "no-store")
@@ -740,6 +861,9 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
         if parsed.path == "/api/channel1/video":
             self.serve_channel1_video(head_only=True)
             return
+        if parsed.path == "/api/hotel/logo":
+            self.serve_logo_file(head_only=True)
+            return
         if parsed.path in ("/masaken.apk", "/api/apk/download"):
             self.serve_apk_file(head_only=True)
             return
@@ -747,6 +871,12 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.serve_channels_m3u(head_only=True)
             return
         super().do_HEAD()
+
+    def get_client_ip(self) -> str:
+        fwd = (self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+        if fwd and fwd != "127.0.0.1":
+            return fwd[:45]
+        return str(self.client_address[0] or "unknown")[:45]
 
     def send_json(self, code: int, payload) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -774,6 +904,42 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
         clean = normalize_digits(pin)
         return bool(clean) and sha256_hex(clean) == data.get("staff_pin_hash")
 
+    def require_staff_or_reply(self, data: dict, pin: str) -> bool:
+        ip = self.get_client_ip()
+        blocked, retry = rate_limit_is_blocked(ip, "staff_pin", 10, 300)
+        if blocked:
+            self.send_json(429, {"error": {"message": f"تم حظر المحاولات مؤقتاً — انتظر {retry} ثانية"}})
+            return False
+        if self.verify_staff(data, pin):
+            rate_limit_record(ip, "staff_pin", 300, reset=True)
+            return True
+        rate_limit_record(ip, "staff_pin", 300, reset=False)
+        self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+        return False
+
+    def is_room_authorized(self, data: dict, room: str, pin: str = "", device_id: str = "") -> bool:
+        clean_room = normalize_digits(room)
+        clean_pin = normalize_digits(pin)
+        if clean_pin and self.verify_staff(data, clean_pin):
+            return True
+        if clean_room and len(clean_pin) == 4 and clean_pin.isdigit():
+            g = data.get("guests", {}).get(clean_room)
+            if g and str(g.get("cast_pin", "")).strip() == clean_pin:
+                return True
+        clean_dev = re.sub(r"[^a-zA-Z0-9_-]", "", str(device_id or ""))[:32]
+        if clean_room and clean_dev:
+            with tv_screens_lock:
+                reg = dict((data.get("screens_registry") or {}).get(f"room-{clean_room}") or {})
+                live_room = dict(tv_screens.get(f"room-{clean_room}") or {})
+                live_sim = dict(tv_screens.get(f"sim-{clean_room}") or {})
+            bound_real = str(live_room.get("device_id") or reg.get("device_id") or "").strip()
+            if bound_real and clean_dev == bound_real:
+                return True
+            bound_sim = str(live_sim.get("device_id") or "").strip()
+            if bound_sim and clean_dev == bound_sim and not bound_real:
+                return True
+        return False
+
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         if parsed.path == "/masaken.apk":
@@ -800,6 +966,12 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
         if parsed.path == "/api/staff/apk/upload":
             self.handle_apk_upload(urllib.parse.parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/staff/apps/upload":
+            self.handle_fleet_app_upload(urllib.parse.parse_qs(parsed.query))
+            return
+        if parsed.path == "/api/staff/logo/upload":
+            self.handle_logo_upload(urllib.parse.parse_qs(parsed.query))
             return
         if not parsed.path.startswith("/api/"):
             self.send_error(405, "Method Not Allowed")
@@ -892,13 +1064,136 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
         self.stream_file_with_range(APK_FILE_PATH, "application/vnd.android.package-archive", head_only=head_only)
 
-    def handle_apk_upload(self, qs: dict):
-        """Allow hotel admin to upload/replace the local Android TV APK (/masaken.apk)."""
-        pin = normalize_digits((qs.get("pin") or [""])[0])
+    def serve_logo_file(self, head_only: bool = False):
         with db_lock:
             data = load_db()
-            if not self.verify_staff(data, pin):
-                self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+            logo = data.get("hotel_logo") or {}
+        lpath = logo.get("path") or ""
+        if not lpath or not os.path.exists(lpath):
+            self.send_json(404, {"error": {"message": "لا يوجد شعار مخصص"}})
+            return
+        self.stream_file_with_range(lpath, logo.get("mime") or "image/png", head_only=head_only)
+
+    def handle_logo_upload(self, qs: dict):
+        pin = normalize_digits((qs.get("pin") or [self.headers.get("X-Staff-Pin") or ""])[0])
+        with db_lock:
+            data = load_db()
+            if not self.require_staff_or_reply(data, pin):
+                return
+        length, ok = self.read_binary_upload(MAX_LOGO_BYTES)
+        if not ok:
+            return
+        raw_name = urllib.parse.unquote((qs.get("name") or [self.headers.get("X-File-Name") or "logo.png"])[0]).strip()
+        filename = os.path.basename(raw_name)[:80] or "logo.png"
+        ext = os.path.splitext(filename)[1].lower()
+        raw_ct = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        logo_mimes = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+            "image/svg+xml": ".svg",
+        }
+        logo_exts = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".svg": "image/svg+xml",
+        }
+        if raw_ct in logo_mimes:
+            suffix = logo_mimes[raw_ct]
+            mime = "image/jpeg" if raw_ct == "image/jpg" else raw_ct
+        elif ext in logo_exts:
+            suffix = ext
+            mime = logo_exts[ext]
+        else:
+            self.send_json(415, {"error": {"message": "يرجى اختيار صورة صالحة للشعار (PNG / JPG / SVG / WebP)"}})
+            return
+
+        tok = uuid.uuid4().hex[:8]
+        dest = os.path.join(CHANNEL1_DIR, f"hotel_logo_{tok}{suffix}")
+        if not self.write_request_body_to_file(dest, length):
+            return
+        with db_lock:
+            data = load_db()
+            prev = data.get("hotel_logo") or {}
+            ver = int(prev.get("version") or 0) + 1
+            data["hotel_logo"] = {
+                "filename": filename,
+                "mime": mime,
+                "size": length,
+                "version": ver,
+                "path": dest,
+                "updated_at": now_iso(),
+            }
+            save_db(data)
+        old_p = prev.get("path")
+        if old_p and old_p != dest and os.path.exists(old_p):
+            try:
+                os.unlink(old_p)
+            except OSError:
+                pass
+        self.send_json(200, {"ok": True, "logo_url": f"/api/hotel/logo?v={ver}"})
+
+    def _sync_maqam_apk_into_dist(self, src_apk: str, parsed_meta: dict):
+        tmp = APK_FILE_PATH + ".tmp"
+        shutil.copy2(src_apk, tmp)
+        os.replace(tmp, APK_FILE_PATH)
+        with db_lock:
+            data = load_db()
+            data["apk_info"] = {
+                "filename": "masaken.apk",
+                "size": int(parsed_meta.get("size") or os.path.getsize(APK_FILE_PATH)),
+                "sha256": parsed_meta.get("sha256") or "",
+                "version_code": int(parsed_meta.get("version_code") or 0),
+                "version_name": parsed_meta.get("version_name") or "",
+                "updated_at": now_iso(),
+            }
+            save_db(data)
+
+    def handle_fleet_app_upload(self, qs: dict):
+        pin = normalize_digits((qs.get("pin") or [self.headers.get("X-Staff-Pin") or ""])[0])
+        app_key = str((qs.get("app_key") or [""])[0]).strip().lower()
+        with db_lock:
+            data = load_db()
+            if not self.require_staff_or_reply(data, pin):
+                return
+        if app_key not in apk_fleet_manager.TRACKED_APPS:
+            self.send_json(400, {"error": {"message": "تطبيق غير معروف"}})
+            return
+        length, ok = self.read_binary_upload(MAX_APK_BYTES)
+        if not ok:
+            return
+        raw_name = urllib.parse.unquote((qs.get("name") or [self.headers.get("X-File-Name") or f"{app_key}.apk"])[0]).strip()
+        filename = os.path.basename(raw_name)[:100] or f"{app_key}.apk"
+        fd, tmp_up = tempfile.mkstemp(prefix="fleet_up_", suffix=os.path.splitext(filename)[1].lower() or ".apk")
+        os.close(fd)
+        try:
+            if not self.write_request_body_to_file(tmp_up, length):
+                return
+            meta = fleet_mgr.store_uploaded_bundle(
+                app_key,
+                tmp_up,
+                filename,
+                sync_maqam_cb=self._sync_maqam_apk_into_dist,
+            )
+            self.send_json(200, {"ok": True, "app": {k: v for k, v in meta.items() if k != "files"}})
+        except Exception as exc:
+            self.send_json(400, {"error": {"message": str(exc)}})
+        finally:
+            try:
+                if os.path.exists(tmp_up):
+                    os.unlink(tmp_up)
+            except OSError:
+                pass
+
+    def handle_apk_upload(self, qs: dict):
+        """Allow hotel admin to upload/replace the local Android TV APK (/masaken.apk)."""
+        pin = normalize_digits((qs.get("pin") or [self.headers.get("X-Staff-Pin") or ""])[0])
+        with db_lock:
+            data = load_db()
+            if not self.require_staff_or_reply(data, pin):
                 return
 
         length, ok = self.read_binary_upload(MAX_APK_BYTES)
@@ -915,11 +1210,20 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
         os.replace(tmp_path, APK_FILE_PATH)
 
+        parsed_meta = apk_fleet_manager.parse_apk_file(APK_FILE_PATH)
+        try:
+            fleet_mgr.store_uploaded_bundle("maqam", APK_FILE_PATH, filename)
+        except Exception:
+            pass
+
         with db_lock:
             data = load_db()
             data["apk_info"] = {
                 "filename": filename,
                 "size": length,
+                "sha256": parsed_meta.get("sha256") or "",
+                "version_code": int(parsed_meta.get("version_code") or 0),
+                "version_name": parsed_meta.get("version_name") or "",
                 "updated_at": now_iso(),
             }
             save_db(data)
@@ -1020,11 +1324,10 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def handle_channel1_upload(self, qs: dict):
         """Upload persistent Hotel Welcome Video locked permanently as Channel #1."""
-        pin = normalize_digits((qs.get("pin") or [""])[0])
+        pin = normalize_digits((qs.get("pin") or [self.headers.get("X-Staff-Pin") or ""])[0])
         with db_lock:
             data = load_db()
-            if not self.verify_staff(data, pin):
-                self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+            if not self.require_staff_or_reply(data, pin):
                 return
 
         length, ok = self.read_binary_upload(MAX_CHANNEL1_BYTES)
@@ -1176,9 +1479,28 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             with db_lock:
                 data = load_db()
                 settings = dict(data.get("hotel_settings", DEFAULT_SETTINGS))
+                logo = data.get("hotel_logo") or {}
+                slides = list(data.get("lobby_slides") or [])
             if PUBLIC_URL.startswith(("http://", "https://")):
                 settings["public_url"] = PUBLIC_URL
+            settings["hotel_logo_url"] = (
+                f"/api/hotel/logo?v={int(logo.get('version') or 1)}"
+                if logo.get("path") and os.path.exists(logo.get("path", ""))
+                else None
+            )
+            settings["lobby_slides"] = slides
             self.send_json(200, settings)
+            return
+
+        if path == "/api/hotel/logo":
+            self.serve_logo_file(head_only=False)
+            return
+
+        if path == "/api/lobby/slides":
+            with db_lock:
+                data = load_db()
+                slides = list(data.get("lobby_slides") or [])
+            self.send_json(200, {"ok": True, "slides": slides})
             return
 
         if path == "/api/guest":
@@ -1186,17 +1508,45 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             if not room:
                 self.send_json(200, None)
                 return
+            pin = normalize_digits((qs.get("pin") or [""])[0])
+            staff_pin = normalize_digits((qs.get("staff_pin") or [self.headers.get("X-Staff-Pin") or ""])[0])
+            dev_id = (qs.get("device_id") or [self.headers.get("X-TV-Device") or ""])[0].strip()
             with db_lock:
                 data = load_db()
                 g = data["guests"].get(room)
-                self.send_json(200, g if g else None)
+                if not g:
+                    self.send_json(200, None)
+                    return
+                authorized = self.is_room_authorized(data, room, pin=staff_pin or pin, device_id=dev_id)
+                if authorized:
+                    self.send_json(200, g)
+                else:
+                    self.send_json(
+                        200,
+                        {
+                            "room_number": g.get("room_number") or room,
+                            "full_name": g.get("full_name") or "",
+                            "preferred_lang": g.get("preferred_lang") or "ar",
+                            "pin_set": bool(g.get("cast_pin")),
+                        },
+                    )
             return
 
         if path == "/api/requests":
             room = normalize_digits((qs.get("room") or [""])[0])
             status = (qs.get("status") or [""])[0].strip().lower()
+            pin = normalize_digits((qs.get("pin") or [""])[0])
+            staff_pin = normalize_digits((qs.get("staff_pin") or [self.headers.get("X-Staff-Pin") or ""])[0])
+            dev_id = (qs.get("device_id") or [self.headers.get("X-TV-Device") or ""])[0].strip()
             with db_lock:
                 data = load_db()
+                if room:
+                    if not self.is_room_authorized(data, room, pin=staff_pin or pin, device_id=dev_id):
+                        self.send_json(403, {"error": {"message": "رمز الغرفة مطلوب أو غير صحيح"}})
+                        return
+                else:
+                    if not self.require_staff_or_reply(data, staff_pin or pin):
+                        return
                 rows = list(data.get("requests", []))
             if room:
                 rows = [r for r in rows if str(r.get("room_number", "")) == room]
@@ -1210,10 +1560,16 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             room = normalize_digits((qs.get("room") or [""])[0])
             after = (qs.get("after") or [""])[0].strip()
             latest_only = (qs.get("latest") or [""])[0].strip() == "1"
+            pin = normalize_digits((qs.get("pin") or [""])[0])
+            staff_pin = normalize_digits((qs.get("staff_pin") or [self.headers.get("X-Staff-Pin") or ""])[0])
+            dev_id = (qs.get("device_id") or [self.headers.get("X-TV-Device") or ""])[0].strip()
             with db_lock:
                 data = load_db()
                 rows = list(data.get("notifications", []))
-            if room:
+                room_allowed = bool(room) and self.is_room_authorized(
+                    data, room, pin=staff_pin or pin, device_id=dev_id
+                )
+            if room_allowed:
                 rows = [r for r in rows if r.get("room_number") in (None, "", room)]
             else:
                 rows = [r for r in rows if r.get("room_number") in (None, "")]
@@ -1249,23 +1605,26 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         if path == "/api/widgets":
             y, m, d, today_str = riyadh_today()
+            city, country, lat, lon = get_hotel_coords_and_city()
+            loc_sig = f"{city}|{country}|{lat:.4f}|{lon:.4f}"
             with widgets_lock:
                 cache = load_widgets_cache()
             p_map = cache.get("prayers_by_date") or {}
-            cached_today = p_map.get(today_str)
+            cached_today = p_map.get(today_str) if cache.get("loc_sig") == loc_sig else None
             if cached_today and all(k in cached_today for k in ("Fajr", "Dhuhr", "Asr", "Maghrib", "Isha")):
                 prayers = cached_today
                 prayers_source = "aladhan_cache"
             else:
-                prayers = compute_jeddah_prayers(y, m, d)
+                prayers = compute_jeddah_prayers(y, m, d, lat=lat, lon=lon)
                 prayers_source = "umm_alqura_math"
             self.send_json(
                 200,
                 {
                     "date": today_str,
+                    "city": city,
                     "prayers": prayers,
                     "prayers_source": prayers_source,
-                    "weather": cache.get("weather"),
+                    "weather": cache.get("weather") if cache.get("loc_sig") == loc_sig else None,
                 },
             )
             return
@@ -1314,12 +1673,20 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/guest/sync-pin":
             room = normalize_digits(body.get("room"))
             pin = normalize_digits(body.get("pin"))
+            staff_pin = normalize_digits(body.get("staff_pin") or self.headers.get("X-Staff-Pin") or "")
+            dev_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(body.get("device_id") or self.headers.get("X-TV-Device") or ""))[:32]
             if not room or len(pin) != 4 or not pin.isdigit():
                 self.send_json(400, {"error": {"message": "Invalid room or PIN"}})
                 return
             with db_lock:
                 data = load_db()
                 g = data["guests"].get(room)
+                if g and g.get("cast_pin"):
+                    if self.is_room_authorized(data, room, pin=staff_pin or pin, device_id=dev_id):
+                        self.send_json(200, g)
+                    else:
+                        self.send_json(403, {"error": {"message": "غير مصرح بتعديل رمز هذه الغرفة"}})
+                    return
                 if not g:
                     g = {
                         "room_number": room,
@@ -1329,25 +1696,36 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                     }
                     data["guests"][room] = g
                     save_db(data)
-                elif not g.get("cast_pin"):
+                else:
                     g["cast_pin"] = pin
                     save_db(data)
                 self.send_json(200, g)
             return
 
         if path == "/api/verify-pin":
+            ip = self.get_client_ip()
+            blocked, retry = rate_limit_is_blocked(ip, "guest_pin", 12, 300)
+            if blocked:
+                self.send_json(429, {"valid": False, "error": {"message": f"تم إيقاف التحقق مؤقتاً — انتظر {retry} ثانية"}})
+                return
             room = normalize_digits(body.get("room"))
             pin = normalize_digits(body.get("pin"))
             if not room or len(pin) != 4 or not pin.isdigit():
+                rate_limit_record(ip, "guest_pin", 300, reset=False)
                 self.send_json(200, {"valid": False, "full_name": None, "preferred_lang": "ar"})
                 return
             with db_lock:
                 data = load_db()
                 g = data["guests"].get(room)
                 if not g or not g.get("cast_pin"):
+                    rate_limit_record(ip, "guest_pin", 300, reset=False)
                     self.send_json(200, {"valid": False, "full_name": None, "preferred_lang": "ar"})
                     return
                 valid = str(g.get("cast_pin", "")).strip() == pin
+                if valid:
+                    rate_limit_record(ip, "guest_pin", 300, reset=True)
+                else:
+                    rate_limit_record(ip, "guest_pin", 300, reset=False)
                 self.send_json(
                     200,
                     {
@@ -1361,25 +1739,37 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/requests":
             room = normalize_digits(body.get("room_number"))
             req_type = str(body.get("request_type") or "").strip()
+            pin = normalize_digits(body.get("pin"))
+            staff_pin = normalize_digits(body.get("staff_pin") or self.headers.get("X-Staff-Pin") or "")
+            dev_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(body.get("device_id") or self.headers.get("X-TV-Device") or ""))[:32]
             if not room or not req_type:
                 self.send_json(400, {"error": {"message": "رقم الغرفة ونوع الطلب مطلوبان"}})
                 return
-            row = {
-                "id": str(uuid.uuid4()),
-                "room_number": room,
-                "request_type": req_type,
-                "status": "pending",
-                "created_at": now_iso(),
-                "completed_at": None,
-            }
             with db_lock:
                 data = load_db()
+                if not self.is_room_authorized(data, room, pin=staff_pin or pin, device_id=dev_id):
+                    self.send_json(403, {"error": {"message": "رمز الغرفة غير صحيح أو انتهت الجلسة"}})
+                    return
+                row = {
+                    "id": str(uuid.uuid4()),
+                    "room_number": room,
+                    "request_type": req_type,
+                    "status": "pending",
+                    "created_at": now_iso(),
+                    "completed_at": None,
+                }
                 data["requests"].append(row)
                 save_db(data)
             self.send_json(200, {"data": [row], "error": None})
             return
 
         if path == "/api/rtc/send":
+            ip = self.get_client_ip()
+            blocked, retry = rate_limit_is_blocked(ip, "rtc_send", 120, 30)
+            if blocked:
+                self.send_json(429, {"error": {"message": f"معدل طلبات البث مرتفع ({retry}ث)"}})
+                return
+            rate_limit_record(ip, "rtc_send", 30, reset=False)
             channel = str(body.get("channel") or "").strip()
             payload = body.get("payload")
             if not channel or not isinstance(payload, dict):
@@ -1419,10 +1809,16 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             return
 
         if path == "/api/staff/login":
+            ip = self.get_client_ip()
+            blocked, retry = rate_limit_is_blocked(ip, "staff_pin", 10, 300)
+            if blocked:
+                self.send_json(429, {"ok": False, "error": {"message": f"محاولات دخول كثيرة — انتظر {retry} ثانية"}})
+                return
             pin = normalize_digits(body.get("pin"))
             with db_lock:
                 data = load_db()
                 ok = self.verify_staff(data, pin)
+            rate_limit_record(ip, "staff_pin", 300, reset=ok)
             self.send_json(200, {"ok": ok, "localMode": True})
             return
 
@@ -1430,8 +1826,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             pin = normalize_digits(body.get("pin"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"data": None, "error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 guests = sorted(data.get("guests", {}).values(), key=sort_room_key)
             self.send_json(200, {"data": guests, "error": None, "localMode": True})
@@ -1444,8 +1839,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             lang = "en" if body.get("lang") == "en" else "ar"
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"data": None, "error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 if not room:
                     self.send_json(400, {"data": None, "error": {"message": "رقم الغرفة مطلوب"}})
@@ -1468,8 +1862,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             room = normalize_digits(body.get("room"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"data": None, "error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 old = data["guests"].get(room, {})
                 old_pin = str(old.get("cast_pin") or "")
@@ -1481,7 +1874,18 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                 }
                 data["guests"][room] = row
                 save_db(data)
+                auto_wipe = str((data.get("hotel_settings") or {}).get("auto_clear_apps_checkout") or "0") == "1"
             clear_room_media(room, notify_pin=old_pin, full_reset=True)
+            if auto_wipe and room:
+                with tv_screens_lock:
+                    scr = dict(tv_screens.get(f"room-{room}") or {})
+                tv_ip = str(scr.get("ip") or "").strip()
+                if tv_ip and not tv_ip.startswith("127.") and scr.get("platform") == "android_tv":
+                    threading.Thread(
+                        target=fleet_mgr.clear_guest_apps_on_tv,
+                        args=(tv_ip,),
+                        daemon=True,
+                    ).start()
             self.send_json(200, {"data": row, "error": None})
             return
 
@@ -1491,8 +1895,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             msg = str(body.get("message") or "").strip()
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 if not msg:
                     self.send_json(400, {"error": {"message": "نص الإشعار مطلوب"}})
@@ -1512,8 +1915,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             pin = normalize_digits(body.get("pin"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"data": [], "error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 rows = list(data.get("notifications", []))
             rows.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
@@ -1525,8 +1927,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             req_id = str(body.get("request_id") or "").strip()
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 for r in data.get("requests", []):
                     if str(r.get("id")) == req_id:
@@ -1540,24 +1941,86 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
         if path == "/api/staff/settings":
             pin = normalize_digits(body.get("pin"))
             settings = body.get("settings") or {}
+            loc_changed = False
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 cur = data.setdefault("hotel_settings", dict(DEFAULT_SETTINGS))
                 for k in DEFAULT_SETTINGS:
                     if k not in settings:
                         continue
                     val = str(settings.get(k) or "").strip()
-                    if k == "iptv_m3u_url":
+                    if k in ("prayer_city", "prayer_country", "lat", "lon") and val and val != str(cur.get(k) or ""):
+                        loc_changed = True
+                    if k in ("iptv_m3u_url", "golden_tv_ip"):
                         cur[k] = val
+                    elif k == "auto_clear_apps_checkout":
+                        cur[k] = "1" if val in ("1", "true", "yes") else "0"
                     elif val:
                         cur[k] = val
+                new_tech_pin = normalize_digits(settings.get("tech_pin") or "")
+                if len(new_tech_pin) >= 4:
+                    data["tech_pin_hash"] = sha256_hex(new_tech_pin)
                 save_db(data)
-            if "iptv_m3u_url" in settings:
-                threading.Thread(target=sync_server_caches_once, kwargs={"force_m3u": True}, daemon=True).start()
+            if "iptv_m3u_url" in settings or loc_changed:
+                threading.Thread(
+                    target=sync_server_caches_once,
+                    kwargs={"force_m3u": ("iptv_m3u_url" in settings), "force_widgets": loc_changed},
+                    daemon=True,
+                ).start()
             self.send_json(200, {"error": None})
+            return
+
+        if path == "/api/staff/lobby/slides":
+            pin = normalize_digits(body.get("pin"))
+            raw_slides = body.get("slides")
+            if not isinstance(raw_slides, list):
+                self.send_json(400, {"error": {"message": "صيغة الشرائح غير صالحة"}})
+                return
+            cleaned = []
+            for item in raw_slides[:10]:
+                if not isinstance(item, dict):
+                    continue
+                t_ar = str(item.get("title_ar") or "").strip()[:100]
+                b_ar = str(item.get("body_ar") or "").strip()[:320]
+                if not t_ar and not b_ar:
+                    continue
+                cleaned.append({
+                    "id": str(item.get("id") or uuid.uuid4().hex[:8]),
+                    "tag_ar": str(item.get("tag_ar") or "عرض خاص").strip()[:40],
+                    "tag_en": str(item.get("tag_en") or "Featured").strip()[:40],
+                    "title_ar": t_ar,
+                    "title_en": str(item.get("title_en") or t_ar).strip()[:100],
+                    "body_ar": b_ar,
+                    "body_en": str(item.get("body_en") or b_ar).strip()[:320],
+                    "qr_url": str(item.get("qr_url") or "").strip()[:300],
+                    "qr_caption": str(item.get("qr_caption") or "").strip()[:80],
+                    "enabled": bool(item.get("enabled", True)),
+                })
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                data["lobby_slides"] = cleaned
+                save_db(data)
+            self.send_json(200, {"ok": True, "slides": cleaned})
+            return
+
+        if path == "/api/staff/logo/delete":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                prev = data.pop("hotel_logo", None)
+                save_db(data)
+            if prev and prev.get("path") and os.path.exists(prev.get("path")):
+                try:
+                    os.unlink(prev["path"])
+                except OSError:
+                    pass
+            self.send_json(200, {"ok": True})
             return
 
         if path == "/api/staff/channel1/meta":
@@ -1565,8 +2028,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             title = str(body.get("title") or "").strip()[:80]
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 ch1 = data.get("hotel_channel1")
                 if not ch1 or not ch1.get("path") or not os.path.exists(ch1.get("path")):
@@ -1585,8 +2047,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             pin = normalize_digits(body.get("pin"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 prev = data.pop("hotel_channel1", None)
                 save_db(data)
@@ -1608,6 +2069,16 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             reported_ip = str(body.get("local_ip") or "").strip()[:45]
             fwd_ip = (self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
             client_ip = reported_ip or (fwd_ip if fwd_ip and fwd_ip != "127.0.0.1" else self.client_address[0])
+            raw_apps = body.get("installed_apps")
+            cleaned_apps = {}
+            if isinstance(raw_apps, dict):
+                for ak, av in raw_apps.items():
+                    if ak in apk_fleet_manager.TRACKED_APPS and isinstance(av, dict):
+                        cleaned_apps[ak] = {
+                            "pkg": str(av.get("pkg") or "")[:64],
+                            "version_name": str(av.get("version_name") or "")[:32],
+                            "version_code": int(av.get("version_code") or 0),
+                        }
 
             if platform == "simulator":
                 screen_id = "sim-lobby" if mode == "lobby" else f"sim-{room or dev_id}"
@@ -1623,12 +2094,25 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             persist_needed = False
             with tv_screens_lock:
                 prev = tv_screens.get(screen_id) or {}
-                # Never allow a non-Android web preview to overwrite a registered physical Android TV
-                if prev.get("platform") == "android_tv" and platform != "android_tv":
-                    self.send_json(200, {"ok": True, "screen_id": screen_id, "commands": []})
-                    return
+                prev_dev = str(prev.get("device_id") or "").strip()
+                # Protect registered physical Android TVs from being spoofed/overwritten
+                if prev.get("platform") == "android_tv":
+                    if platform != "android_tv":
+                        self.send_json(200, {"ok": True, "screen_id": screen_id, "commands": []})
+                        return
+                    if prev_dev and dev_id and prev_dev != dev_id:
+                        self.send_json(200, {"ok": True, "screen_id": screen_id, "commands": []})
+                        return
                 last_saved = float(prev.get("_saved_ts") or 0)
-                if platform != "simulator" and (not prev or prev.get("ip") != client_ip or prev.get("app_version") != app_version or (now_ts - last_saved) > 60):
+                final_apps = cleaned_apps if cleaned_apps else (prev.get("installed_apps") or {})
+                apps_changed = bool(cleaned_apps and cleaned_apps != (prev.get("installed_apps") or {}))
+                if platform != "simulator" and (
+                    not prev
+                    or prev.get("ip") != client_ip
+                    or prev.get("app_version") != app_version
+                    or apps_changed
+                    or (now_ts - last_saved) > 60
+                ):
                     persist_needed = True
                     last_saved = now_ts
                 rec = {
@@ -1638,7 +2122,9 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                     "screen_state": screen_state,
                     "app_version": app_version,
                     "platform": platform,
+                    "device_id": dev_id or prev_dev,
                     "ip": client_ip,
+                    "installed_apps": final_apps,
                     "last_seen": now_str,
                     "last_seen_ts": now_ts,
                     "_saved_ts": last_saved,
@@ -1646,22 +2132,42 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                 tv_screens[screen_id] = rec
                 cmds = tv_commands.pop(screen_id, [])
 
-            if persist_needed:
-                with db_lock:
-                    data = load_db()
+            with db_lock:
+                data = load_db()
+                if persist_needed:
                     reg = data.setdefault("screens_registry", {})
                     reg[screen_id] = {k: v for k, v in rec.items() if not k.startswith("_")}
                     save_db(data)
+                hs = dict(data.get("hotel_settings") or DEFAULT_SETTINGS)
+                guest_row = dict(data.get("guests", {}).get(room) or {}) if (mode == "room" and room and room in data.get("guests", {})) else None
+                tech_hash = str(data.get("tech_pin_hash") or sha256_hex(DEFAULT_TECH_PIN))
 
-            self.send_json(200, {"ok": True, "screen_id": screen_id, "commands": cmds})
+            resp_payload = {
+                "ok": True,
+                "screen_id": screen_id,
+                "commands": cmds,
+                "settings_sync": {
+                    "wifi_name": hs.get("wifi_name", ""),
+                    "wifi_pass": hs.get("wifi_pass", ""),
+                    "reception_ext": hs.get("reception_ext", ""),
+                    "hotel_name_ar": hs.get("hotel_name_ar", ""),
+                    "hotel_name_en": hs.get("hotel_name_en", ""),
+                    "city_name_ar": hs.get("city_name_ar", ""),
+                    "city_name_en": hs.get("city_name_en", ""),
+                },
+            }
+            if platform == "android_tv":
+                resp_payload["settings_sync"]["tech_pin_hash"] = tech_hash
+            if guest_row:
+                resp_payload["guest"] = guest_row
+            self.send_json(200, resp_payload)
             return
 
         if path == "/api/staff/channels/list":
             pin = normalize_digits(body.get("pin"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 channels = list(data.get("iptv_channels") or [])
             self.send_json(200, {"ok": True, "channels": channels})
@@ -1687,8 +2193,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                 cleaned.append({"id": cid, "name": name, "group": group, "url": url, "enabled": enabled})
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 data["iptv_channels"] = cleaned
                 save_db(data)
@@ -1699,8 +2204,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             pin = normalize_digits(body.get("pin"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 fresh = copy_default_channels()
                 data["iptv_channels"] = fresh
@@ -1708,22 +2212,13 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json(200, {"ok": True, "channels": fresh})
             return
 
-        if path == "/api/staff/screens":
-            pin = normalize_digits(body.get("pin"))
-            with db_lock:
-                data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
-                    return
-                guests_map = dict(data.get("guests") or {})
-
+        def snapshot_screens(guests_map: dict):
             now_ts = time.time()
             with tv_screens_lock:
-                snapshot = [dict(v) for v in tv_screens.values()]
-
-            out = []
+                raw_snaps = [dict(v) for v in tv_screens.values()]
+            rows = []
             online_cnt = 0
-            for item in snapshot:
+            for item in raw_snaps:
                 last_ts = float(item.get("last_seen_ts") or 0)
                 age = max(0, int(now_ts - last_ts)) if last_ts > 0 else 999999
                 is_online = last_ts > 0 and age <= ONLINE_TTL_SEC
@@ -1731,7 +2226,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                     online_cnt += 1
                 rm = str(item.get("room") or "")
                 g_row = guests_map.get(rm) or {}
-                out.append(
+                rows.append(
                     {
                         "screen_id": item.get("screen_id"),
                         "room": rm,
@@ -1741,6 +2236,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                         "app_version": item.get("app_version") or "—",
                         "platform": item.get("platform") or "web",
                         "ip": item.get("ip") or "—",
+                        "installed_apps": item.get("installed_apps") or {},
                         "last_seen": item.get("last_seen"),
                         "seconds_ago": age,
                         "online": is_online,
@@ -1753,7 +2249,17 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                 r = s["room"]
                 return (0, int(r), "") if r.isdigit() else (2, 0, s["screen_id"])
 
-            out.sort(key=sort_screen_key)
+            rows.sort(key=sort_screen_key)
+            return rows, online_cnt
+
+        if path == "/api/staff/screens":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                guests_map = dict(data.get("guests") or {})
+            out, online_cnt = snapshot_screens(guests_map)
             self.send_json(200, {"ok": True, "screens": out, "online_count": online_cnt, "total_count": len(out)})
             return
 
@@ -1766,8 +2272,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
 
             queued = 0
@@ -1796,8 +2301,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             sid = str(body.get("screen_id") or "").strip()
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
                 reg = data.get("screens_registry") or {}
                 if sid in reg:
@@ -1813,8 +2317,7 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             pin = normalize_digits(body.get("pin"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, pin):
-                    self.send_json(401, {"error": {"message": "رمز الموظف غير صحيح"}})
+                if not self.require_staff_or_reply(data, pin):
                     return
             removed = 0
             with tv_screens_lock:
@@ -1826,13 +2329,202 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json(200, {"ok": True, "removed": removed})
             return
 
+        if path == "/api/staff/apps/status":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                guests_map = dict(data.get("guests") or {})
+                golden_ip = str((data.get("hotel_settings") or {}).get("golden_tv_ip") or "").strip()
+            screens, _ = snapshot_screens(guests_map)
+            matrix = fleet_mgr.build_fleet_matrix(screens, golden_ip=golden_ip)
+            self.send_json(200, {"ok": True, **matrix})
+            return
+
+        if path == "/api/staff/apps/probe-golden":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                golden_ip = str(body.get("golden_ip") or (data.get("hotel_settings") or {}).get("golden_tv_ip") or "").strip()
+            if not golden_ip:
+                self.send_json(400, {"error": {"message": "أدخل عنوان IP للشاشة المرجعية أولاً"}})
+                return
+            ok, target, err = apk_fleet_manager.adb_connect_device(golden_ip)
+            if not ok:
+                self.send_json(400, {"error": {"message": err}})
+                return
+            pkgs = apk_fleet_manager.query_tv_app_packages(target)
+            self.send_json(200, {"ok": True, "target": target, "packages": pkgs})
+            return
+
+        if path == "/api/staff/apps/pull-golden":
+            pin = normalize_digits(body.get("pin"))
+            app_key = str(body.get("app_key") or "").strip().lower()
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                golden_ip = str(body.get("golden_ip") or (data.get("hotel_settings") or {}).get("golden_tv_ip") or "").strip()
+            if not golden_ip:
+                self.send_json(400, {"error": {"message": "حدد IP الشاشة المرجعية في الإعدادات أولاً"}})
+                return
+            try:
+                meta = fleet_mgr.pull_from_golden_tv(
+                    golden_ip,
+                    app_key,
+                    sync_maqam_cb=self._sync_maqam_apk_into_dist,
+                )
+                self.send_json(200, {"ok": True, "app": {k: v for k, v in meta.items() if k != "files"}})
+            except Exception as exc:
+                self.send_json(400, {"error": {"message": str(exc)}})
+            return
+
+        if path == "/api/staff/apps/check-updates":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                golden_ip = str(body.get("golden_ip") or (data.get("hotel_settings") or {}).get("golden_tv_ip") or "").strip()
+            gh_info = None
+            gh_err = None
+            try:
+                gh_info = fleet_mgr.fetch_github_latest_maqam()
+            except Exception as exc:
+                gh_err = str(exc)
+            golden_pkgs = None
+            golden_err = None
+            if golden_ip and apk_fleet_manager.find_adb_bin():
+                ok, target, err = apk_fleet_manager.adb_connect_device(golden_ip)
+                if ok:
+                    golden_pkgs = apk_fleet_manager.query_tv_app_packages(target)
+                else:
+                    golden_err = err
+            self.send_json(
+                200,
+                {
+                    "ok": True,
+                    "github_maqam": gh_info,
+                    "github_error": gh_err,
+                    "golden_packages": golden_pkgs,
+                    "golden_error": golden_err,
+                },
+            )
+            return
+
+        if path == "/api/staff/apps/fetch-github-maqam":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+            try:
+                meta = fleet_mgr.download_github_maqam_to_repo(sync_maqam_cb=self._sync_maqam_apk_into_dist)
+                self.send_json(200, {"ok": True, "app": {k: v for k, v in meta.items() if k != "files"}})
+            except Exception as exc:
+                self.send_json(400, {"error": {"message": str(exc)}})
+            return
+
+        if path == "/api/staff/apps/rollout":
+            pin = normalize_digits(body.get("pin"))
+            app_key = str(body.get("app_key") or "").strip().lower()
+            mode = str(body.get("mode") or "all_outdated").strip().lower()
+            target_sid = str(body.get("target_screen_id") or "").strip()
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                guests_map = dict(data.get("guests") or {})
+            screens, _ = snapshot_screens(guests_map)
+            matrix = fleet_mgr.build_fleet_matrix(screens)
+            app_entry = next((a for a in matrix["apps"] if a["key"] == app_key), None)
+            if not app_entry:
+                self.send_json(400, {"error": {"message": "تطبيق غير معروف"}})
+                return
+            tvs = app_entry["fleet"]["tvs"]
+            if mode == "test_one" and target_sid:
+                targets = [t for t in tvs if t["screen_id"] == target_sid]
+            elif mode == "all":
+                targets = list(tvs)
+            else:
+                targets = [t for t in tvs if t["state"] != "uptodate"]
+
+            def queue_ota_cmd(sid: str):
+                with tv_screens_lock:
+                    q = tv_commands.setdefault(sid, [])
+                    if not any(c.get("command") == "update_apk" for c in q):
+                        q.append({"id": uuid.uuid4().hex[:8], "command": "update_apk", "ts": now_iso()})
+
+            try:
+                job = fleet_mgr.start_rollout(app_key, targets, queue_ota_cb=queue_ota_cmd)
+                self.send_json(200, {"ok": True, "job": job})
+            except Exception as exc:
+                self.send_json(400, {"error": {"message": str(exc)}})
+            return
+
+        if path == "/api/staff/apps/rollout-status":
+            pin = normalize_digits(body.get("pin"))
+            job_id = str(body.get("job_id") or "").strip()
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+            job = fleet_mgr.get_rollout_job(job_id)
+            if not job:
+                self.send_json(404, {"error": {"message": "مهمة التحديث غير موجودة"}})
+                return
+            self.send_json(200, {"ok": True, "job": job})
+            return
+
+        if path == "/api/staff/apps/clear-guest-data":
+            pin = normalize_digits(body.get("pin"))
+            room = normalize_digits(body.get("room"))
+            include_netflix = bool(body.get("include_netflix", False))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+            with tv_screens_lock:
+                scr = dict(tv_screens.get(f"room-{room}") or {})
+            tv_ip = str(scr.get("ip") or "").strip()
+            if not tv_ip or scr.get("platform") != "android_tv":
+                self.send_json(400, {"error": {"message": f"شاشة غرفة {room} غير مسجلة بعنوان IP فعلي"}})
+                return
+            pkgs = list(apk_fleet_manager.DEFAULT_CHECKOUT_WIPE_PACKAGES)
+            if include_netflix:
+                pkgs.extend(["com.netflix.ninja", "com.netflix.mediaclient"])
+            res = fleet_mgr.clear_guest_apps_on_tv(tv_ip, pkgs)
+            self.send_json(200 if res.get("ok") else 400, res)
+            return
+
+        if path == "/api/staff/backup/list":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+            self.send_json(200, {"ok": True, "backups": fleet_mgr.list_db_backups()})
+            return
+
+        if path == "/api/staff/backup/now":
+            pin = normalize_digits(body.get("pin"))
+            with db_lock:
+                data = load_db()
+                if not self.require_staff_or_reply(data, pin):
+                    return
+                snap = fleet_mgr.perform_db_backup(DB_PATH, reason="manual")
+            self.send_json(200, {"ok": True, "backup": snap, "backups": fleet_mgr.list_db_backups()})
+            return
+
         if path == "/api/staff/change-pin":
             old_pin = normalize_digits(body.get("old_pin"))
             new_pin = normalize_digits(body.get("new_pin"))
             with db_lock:
                 data = load_db()
-                if not self.verify_staff(data, old_pin):
-                    self.send_json(401, {"error": {"message": "الرمز الحالي غير صحيح"}})
+                if not self.require_staff_or_reply(data, old_pin):
                     return
                 if len(new_pin) < 4:
                     self.send_json(400, {"error": {"message": "الرمز الجديد يجب أن يكون 4 خانات فأكثر"}})
@@ -1870,6 +2562,7 @@ def main():
             if isinstance(entry, dict):
                 tv_screens[sid] = dict(entry)
     start_cache_sync_worker()
+    start_backup_worker()
     start_udp_discovery_responder(port)
     server = HighConcurrencyHTTPServer((bind_host, port), HotelRequestHandler)
     print(f"Masaken Al-Nuzha Local Server running on http://{bind_host}:{port}/", flush=True)

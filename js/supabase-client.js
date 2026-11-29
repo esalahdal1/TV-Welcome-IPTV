@@ -146,19 +146,27 @@
             return client;
         },
 
-        syncTvPin: async function (room, pin) {
+        syncTvPin: async function (room, pin, deviceId) {
             var safeRoom = utils.normalizeDigits((room || '').trim());
             var safePin = utils.normalizeDigits((pin || '').trim());
             if (!safeRoom || !/^\d{4}$/.test(safePin)) return null;
             if (!(await detectLocalBackend())) return null;
-            var res = await postApi('/api/guest/sync-pin', { room: safeRoom, pin: safePin }, 2500);
+            var res = await postApi('/api/guest/sync-pin', {
+                room: safeRoom,
+                pin: safePin,
+                device_id: deviceId || ''
+            }, 2500);
             return res.ok ? res.data : null;
         },
 
-        fetchGuestProfile: async function (room) {
+        fetchGuestProfile: async function (room, auth) {
             if (!room) return { _offline: true };
             if (await detectLocalBackend()) {
-                var loc = await fetchJson('/api/guest?room=' + encodeURIComponent(room), {}, 2500);
+                var q = new URLSearchParams({ room: room });
+                if (auth && auth.pin) q.set('pin', utils.normalizeDigits(auth.pin));
+                if (auth && auth.staffPin) q.set('staff_pin', utils.normalizeDigits(auth.staffPin));
+                if (auth && auth.deviceId) q.set('device_id', String(auth.deviceId));
+                var loc = await fetchJson('/api/guest?' + q.toString(), {}, 2500);
                 if (!loc.ok) return { _offline: true };
                 return loc.data || null;
             }
@@ -194,6 +202,15 @@
 
             if (await detectLocalBackend()) {
                 var loc = await postApi('/api/verify-pin', { room: safeRoom, pin: safePin }, 3000);
+                if (loc.status === 429) {
+                    return {
+                        valid: false,
+                        rateLimited: true,
+                        error: (loc.data && loc.data.error) || { message: 'تم إيقاف التحقق مؤقتاً' },
+                        full_name: null,
+                        preferred_lang: 'ar'
+                    };
+                }
                 if (loc.ok && loc.data) return loc.data;
                 return { valid: false, full_name: null, preferred_lang: 'ar' };
             }
@@ -248,11 +265,13 @@
             return null;
         },
 
-        fetchNewNotifications: async function (room, lastSeenIso) {
+        fetchNewNotifications: async function (room, lastSeenIso, auth) {
             if (await detectLocalBackend()) {
-                var url = '/api/notifications?room=' + encodeURIComponent(room || '');
-                if (lastSeenIso) url += '&after=' + encodeURIComponent(lastSeenIso);
-                var loc = await fetchJson(url, {}, 2500);
+                var q = new URLSearchParams({ room: room || '' });
+                if (lastSeenIso) q.set('after', lastSeenIso);
+                if (auth && auth.pin) q.set('pin', utils.normalizeDigits(auth.pin));
+                if (auth && auth.deviceId) q.set('device_id', String(auth.deviceId));
+                var loc = await fetchJson('/api/notifications?' + q.toString(), {}, 2500);
                 return (loc.ok && Array.isArray(loc.data)) ? loc.data : [];
             }
             if (!client) return [];
@@ -291,9 +310,15 @@
             return null;
         },
 
-        insertGuestRequest: async function (room, requestTypeLabel) {
+        insertGuestRequest: async function (room, requestTypeLabel, auth) {
             if (await detectLocalBackend()) {
-                var loc = await postApi('/api/requests', { room_number: room, request_type: requestTypeLabel }, 4000);
+                var body = { room_number: room, request_type: requestTypeLabel };
+                if (typeof auth === 'string') body.pin = utils.normalizeDigits(auth);
+                else if (auth && typeof auth === 'object') {
+                    if (auth.pin) body.pin = utils.normalizeDigits(auth.pin);
+                    if (auth.deviceId) body.device_id = String(auth.deviceId);
+                }
+                var loc = await postApi('/api/requests', body, 4000);
                 if (loc.ok && loc.data) return loc.data;
                 return { error: { message: (loc.data && loc.data.error && loc.data.error.message) || 'تعذر الاتصال بالسيرفر المحلي' } };
             }
@@ -304,10 +329,16 @@
             );
         },
 
-        listRoomRequests: async function (room) {
+        listRoomRequests: async function (room, auth) {
             if (!room) return [];
             if (await detectLocalBackend()) {
-                var loc = await fetchJson('/api/requests?room=' + encodeURIComponent(room), {}, 3000);
+                var q = new URLSearchParams({ room: room });
+                if (typeof auth === 'string') q.set('pin', utils.normalizeDigits(auth));
+                else if (auth && typeof auth === 'object') {
+                    if (auth.pin) q.set('pin', utils.normalizeDigits(auth.pin));
+                    if (auth.deviceId) q.set('device_id', String(auth.deviceId));
+                }
+                var loc = await fetchJson('/api/requests?' + q.toString(), {}, 3000);
                 return (loc.ok && Array.isArray(loc.data)) ? loc.data : [];
             }
             if (!client) return [];
@@ -321,11 +352,13 @@
             return [];
         },
 
-        listRequestsByStatus: async function (status) {
+        listRequestsByStatus: async function (status, staffPin) {
             if (await detectLocalBackend()) {
-                var loc = await fetchJson('/api/requests?status=' + encodeURIComponent(status || 'pending'), {}, 3000);
+                var q = new URLSearchParams({ status: status || 'pending' });
+                if (staffPin) q.set('staff_pin', utils.normalizeDigits(staffPin));
+                var loc = await fetchJson('/api/requests?' + q.toString(), {}, 3000);
                 if (loc.ok && Array.isArray(loc.data)) return { data: loc.data, error: null };
-                return { data: null, error: { message: 'تعذر تحميل الطلبات من السيرفر المحلي' } };
+                return { data: null, error: (loc.data && loc.data.error) || { message: 'تعذر تحميل الطلبات من السيرفر المحلي' } };
             }
             if (!client) return { data: null, error: { message: 'Supabase unavailable' } };
             return await withTimeout(
@@ -495,6 +528,15 @@
 
             if (await detectLocalBackend()) {
                 var loc = await postApi('/api/staff/login', { pin: clean }, 3000);
+                if (loc.status === 429) {
+                    return {
+                        ok: false,
+                        rateLimited: true,
+                        error: (loc.data && loc.data.error) || { message: 'تم حظر المحاولات مؤقتاً' },
+                        rpcActive: false,
+                        localMode: true
+                    };
+                }
                 if (loc.ok && loc.data) return { ok: !!loc.data.ok, rpcActive: true, localMode: true };
                 return { ok: false, rpcActive: false, localMode: true };
             }
@@ -724,6 +766,124 @@
             } catch (e) {
                 return { error: { message: 'تعذر تغيير الرمز. تأكد من تشغيل ملف SQL المرحلة 3.' } };
             }
+        },
+
+        staffGetAppsStatus: async function (pin) {
+            if (!(await detectLocalBackend())) return { ok: false, apps: [] };
+            var res = await postApi('/api/staff/apps/status', { pin: utils.normalizeDigits(pin || '') }, 5000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر جلب حالة التطبيقات' } };
+        },
+
+        staffUploadFleetApp: async function (pin, appKey, fileBlob, filename, onProgress) {
+            if (!(await detectLocalBackend())) return { ok: false, error: { message: 'السيرفر المحلي غير متصل' } };
+            var q = new URLSearchParams({
+                pin: utils.normalizeDigits(pin || ''),
+                app_key: String(appKey || ''),
+                name: String(filename || 'app.apk')
+            });
+            return await xhrUploadBinary('/api/staff/apps/upload?' + q.toString(), fileBlob, onProgress);
+        },
+
+        staffProbeGoldenTv: async function (pin, goldenIp) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/apps/probe-golden', {
+                pin: utils.normalizeDigits(pin || ''),
+                golden_ip: String(goldenIp || '').trim()
+            }, 20000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر فحص الشاشة المرجعية' } };
+        },
+
+        staffPullGoldenApp: async function (pin, appKey, goldenIp) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/apps/pull-golden', {
+                pin: utils.normalizeDigits(pin || ''),
+                app_key: String(appKey || ''),
+                golden_ip: String(goldenIp || '').trim()
+            }, 90000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر السحب من الشاشة المرجعية' } };
+        },
+
+        staffCheckAppUpdates: async function (pin, goldenIp) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/apps/check-updates', {
+                pin: utils.normalizeDigits(pin || ''),
+                golden_ip: String(goldenIp || '').trim()
+            }, 20000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر فحص التحديثات' } };
+        },
+
+        staffFetchGithubMaqam: async function (pin) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/apps/fetch-github-maqam', {
+                pin: utils.normalizeDigits(pin || '')
+            }, 60000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر الجلب من GitHub' } };
+        },
+
+        staffStartRollout: async function (pin, appKey, mode, targetScreenId) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/apps/rollout', {
+                pin: utils.normalizeDigits(pin || ''),
+                app_key: String(appKey || ''),
+                mode: mode || 'all_outdated',
+                target_screen_id: targetScreenId || ''
+            }, 10000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر بدء التوزيع' } };
+        },
+
+        staffGetRolloutStatus: async function (pin, jobId) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/apps/rollout-status', {
+                pin: utils.normalizeDigits(pin || ''),
+                job_id: String(jobId || '')
+            }, 4000);
+            return (res.ok && res.data) ? res.data : { ok: false };
+        },
+
+        staffClearGuestApps: async function (pin, room, includeNetflix) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/apps/clear-guest-data', {
+                pin: utils.normalizeDigits(pin || ''),
+                room: utils.normalizeDigits(room || ''),
+                include_netflix: !!includeNetflix
+            }, 20000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر مسح تطبيقات النزيل' } };
+        },
+
+        staffUploadHotelLogo: async function (pin, fileBlob, filename, onProgress) {
+            if (!(await detectLocalBackend())) return { ok: false, error: { message: 'السيرفر المحلي غير متصل' } };
+            var q = new URLSearchParams({
+                pin: utils.normalizeDigits(pin || ''),
+                name: String(filename || 'logo.png')
+            });
+            return await xhrUploadBinary('/api/staff/logo/upload?' + q.toString(), fileBlob, onProgress);
+        },
+
+        staffDeleteHotelLogo: async function (pin) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/logo/delete', { pin: utils.normalizeDigits(pin || '') }, 4000);
+            return (res.ok && res.data) ? res.data : { ok: false };
+        },
+
+        staffSaveLobbySlides: async function (pin, slides) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/lobby/slides', {
+                pin: utils.normalizeDigits(pin || ''),
+                slides: slides || []
+            }, 5000);
+            return (res.ok && res.data) ? res.data : { ok: false, error: (res.data && res.data.error) || { message: 'تعذر حفظ الشرائح' } };
+        },
+
+        staffListBackups: async function (pin) {
+            if (!(await detectLocalBackend())) return { ok: false, backups: [] };
+            var res = await postApi('/api/staff/backup/list', { pin: utils.normalizeDigits(pin || '') }, 4000);
+            return (res.ok && res.data) ? res.data : { ok: false, backups: [] };
+        },
+
+        staffRunBackupNow: async function (pin) {
+            if (!(await detectLocalBackend())) return { ok: false };
+            var res = await postApi('/api/staff/backup/now', { pin: utils.normalizeDigits(pin || '') }, 6000);
+            return (res.ok && res.data) ? res.data : { ok: false };
         }
     };
 })(window);

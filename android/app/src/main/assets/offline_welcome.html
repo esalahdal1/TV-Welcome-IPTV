@@ -241,6 +241,18 @@
   var isLobby = mode === 'lobby';
   var lang = (q.get('lang') || 'ar').toLowerCase() === 'en' ? 'en' : 'ar';
 
+  var offlineCfg = {};
+  try {
+    if (window.TVIP && typeof window.TVIP.getOfflineConfigJson === 'function') {
+      var rawCfg = window.TVIP.getOfflineConfigJson();
+      if (rawCfg) offlineCfg = JSON.parse(rawCfg) || {};
+    }
+  } catch (e) {}
+
+  if (offlineCfg.wifi_name) document.getElementById('valWifi').innerText = offlineCfg.wifi_name;
+  if (offlineCfg.wifi_pass) document.getElementById('valPass').innerText = offlineCfg.wifi_pass;
+  if (offlineCfg.reception_ext) document.getElementById('valRec').innerText = offlineCfg.reception_ext;
+
   var btns = [
     document.getElementById('btnLiveTv'),
     document.getElementById('btnRetry'),
@@ -259,10 +271,10 @@
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
     if (lang === 'en') {
-      document.getElementById('brandTitle').innerText = 'MAQAM • MASAKEN AL-NUZHA';
-      document.getElementById('clockDate').innerText = 'Jeddah • Al-Nuzha District';
+      document.getElementById('brandTitle').innerText = offlineCfg.hotel_name_en || 'MAQAM • MASAKEN AL-NUZHA';
+      document.getElementById('clockDate').innerText = offlineCfg.city_name_en || 'Jeddah • Al-Nuzha District';
       document.getElementById('offlineTag').innerText = 'Offline Backup Mode • Local Live TV Available';
-      document.getElementById('welcomeHeadline').innerText = isLobby ? 'Welcome to Masaken Lounge' : 'Welcome to Masaken Al-Nuzha';
+      document.getElementById('welcomeHeadline').innerText = isLobby ? 'Welcome to Our Hotel Lounge' : ('Welcome to ' + (offlineCfg.hotel_name_en || 'Masaken Al-Nuzha'));
       document.getElementById('welcomeDesc').innerText = 'We wish you a pleasant stay. You can continue watching Live TV channels anytime by pressing Down (▼) or OK.';
       document.getElementById('lblWifi').innerText = 'Wi-Fi Network';
       document.getElementById('lblPass').innerText = 'Wi-Fi Password';
@@ -273,10 +285,10 @@
       document.getElementById('remoteHint').innerText = 'Navigate: ◄ ► • Select: OK • Live TV: ▼';
       document.getElementById('roomBadge').innerText = isLobby ? 'Guest Lounge' : (room ? ('Room ' + room) : 'Guest TV');
     } else {
-      document.getElementById('brandTitle').innerText = 'مَقَام • مساكن النزهة';
-      document.getElementById('clockDate').innerText = 'جدة • حي النزهة، المملكة العربية السعودية';
+      document.getElementById('brandTitle').innerText = offlineCfg.hotel_name_ar || 'مَقَام • مساكن النزهة';
+      document.getElementById('clockDate').innerText = offlineCfg.city_name_ar || 'جدة • حي النزهة، المملكة العربية السعودية';
       document.getElementById('offlineTag').innerText = 'الوضع المحلي الاحتياطي • القنوات الداخلية متاحة';
-      document.getElementById('welcomeHeadline').innerText = isLobby ? 'أهلاً بكم في صالة مساكن النزهة' : 'مرحباً بكم في مساكن النزهة';
+      document.getElementById('welcomeHeadline').innerText = isLobby ? 'أهلاً بكم في صالة الضيوف' : ('مرحباً بكم في ' + (offlineCfg.hotel_name_ar || 'مساكن النزهة'));
       document.getElementById('welcomeDesc').innerText = 'نتمنى لكم إقامة هادئة ومريحة. يمكنكم مشاهدة القنوات التلفزيونية المباشرة بالضغط على السهم للأسفل (▼) أو OK.';
       document.getElementById('lblWifi').innerText = 'شبكة الواي فاي (Wi-Fi)';
       document.getElementById('lblPass').innerText = 'كلمة مرور الواي فاي';

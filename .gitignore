@@ -11,6 +11,8 @@ scripts/widgets_cache.json
 scripts/cached_channels.m3u
 scripts/channel1_media/
 scripts/apk_dist/
+scripts/app_repo/
+scripts/backups/
 android/keystore/
 .agents/rules/local-ops.md
 .ai_local_*

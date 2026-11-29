@@ -61,6 +61,12 @@
         PUBLIC_URL: (params.get('publicUrl') || '').replace(/\/+$/, '') || null,
         ADMIN_PIN: '1234',
         HOTEL_DEFAULTS: {
+            hotelNameAr: 'مَقَام — مساكن النزهة',
+            hotelNameEn: 'MAQAM — MASAKEN AL-NUZHA',
+            companyNameAr: 'مَقَام • شركة مساكن الرفاهية',
+            companyNameEn: 'MAQAM TV • MASAKEN ALRAFAHYA',
+            cityNameAr: 'جدة - حي النزهة',
+            cityNameEn: 'Jeddah - Al-Nuzha',
             wifiName: 'Masaken_Guest',
             wifiPass: 'Masaken@2026',
             receptionExt: '0 / 100',
@@ -70,7 +76,8 @@
             lat: 21.5433,
             lon: 39.1728,
             city: 'Jeddah',
-            country: 'Saudi Arabia'
+            country: 'Saudi Arabia',
+            hotelLogoUrl: null
         },
         ENTERTAINMENT_APPS: [
             { id: 'netflix', nameAr: 'نتفلكس', nameEn: 'Netflix', logo: 'N', cls: 'netflix' },
@@ -98,6 +105,25 @@
     TVApp.utils = {
         normalizeDigits: normalizeDigits,
         escapeHtml: escapeHtml,
+        getScreenDeviceId: function (prefix) {
+            try {
+                if (global.TVIP && typeof global.TVIP.getDeviceId === 'function') {
+                    var nativeId = String(global.TVIP.getDeviceId() || '').trim();
+                    if (nativeId) return nativeId;
+                }
+            } catch (e) {}
+            var pfx = String(prefix || (TVApp.config.IS_SIMULATOR ? 'sim' : 'web'));
+            var storageKey = 'TV_WEB_DEVICE_ID_' + pfx.toUpperCase();
+            try {
+                var saved = global.localStorage.getItem(storageKey) || '';
+                if (saved) return saved;
+                var fresh = pfx + '-' + Math.random().toString(36).slice(2, 10);
+                global.localStorage.setItem(storageKey, fresh);
+                return fresh;
+            } catch (e2) {
+                return pfx + '-tv';
+            }
+        },
         getOrCreateFallbackPin: function (room) {
             var key = 'ROOM_CAST_PIN_' + (room || 'GUEST');
             try {

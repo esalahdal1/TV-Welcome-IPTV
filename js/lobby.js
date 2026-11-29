@@ -11,6 +11,7 @@
     var state = {
         slideIndex: 0,
         hotel: Object.assign({}, cfg.HOTEL_DEFAULTS),
+        customSlides: [],
         latestAnnouncement: null,
         rotateTimer: null,
         toastShowing: false,
@@ -103,14 +104,29 @@
 
         var remote = await db.fetchHotelSettings();
         if (remote) {
+            state.hotel.hotelNameAr = remote.hotel_name_ar || state.hotel.hotelNameAr;
+            state.hotel.hotelNameEn = remote.hotel_name_en || state.hotel.hotelNameEn;
+            state.hotel.companyNameAr = remote.company_name_ar || state.hotel.companyNameAr;
+            state.hotel.companyNameEn = remote.company_name_en || state.hotel.companyNameEn;
+            state.hotel.cityNameAr = remote.city_name_ar || state.hotel.cityNameAr;
+            state.hotel.cityNameEn = remote.city_name_en || state.hotel.cityNameEn;
+            state.hotel.prayerCity = remote.prayer_city || state.hotel.city;
+            state.hotel.prayerCountry = remote.prayer_country || state.hotel.country;
+            state.hotel.lat = remote.lat || state.hotel.lat;
+            state.hotel.lon = remote.lon || state.hotel.lon;
             state.hotel.wifiName = remote.wifi_name || state.hotel.wifiName;
             state.hotel.wifiPass = remote.wifi_pass || state.hotel.wifiPass;
             state.hotel.receptionExt = remote.reception_ext || state.hotel.receptionExt;
             state.hotel.breakfastHours = remote.breakfast_hours || state.hotel.breakfastHours;
             state.hotel.checkoutTime = remote.checkout_time || state.hotel.checkoutTime;
+            state.hotel.hotelLogoUrl = remote.hotel_logo_url || null;
+            state.customSlides = Array.isArray(remote.lobby_slides) ? remote.lobby_slides : [];
             try { global.localStorage.setItem('HOTEL_SETTINGS_CACHE', JSON.stringify(state.hotel)); } catch (e2) {}
         }
         renderSlide();
+        if (TVApp.widgets && typeof TVApp.widgets.refreshLanguage === 'function') {
+            TVApp.widgets.refreshLanguage();
+        }
     }
 
     function buildSlides() {
@@ -151,6 +167,21 @@
             }
         ];
 
+        if (Array.isArray(state.customSlides)) {
+            var isEn = i18n.getLang() === 'en';
+            state.customSlides.forEach(function (cs) {
+                if (!cs || cs.enabled === false) return;
+                slides.push({
+                    tag: isEn ? (cs.tag_en || cs.tag_ar || lb.slide1Tag) : (cs.tag_ar || lb.slide1Tag),
+                    title: isEn ? (cs.title_en || cs.title_ar || '') : (cs.title_ar || ''),
+                    body: isEn ? (cs.body_en || cs.body_ar || '') : (cs.body_ar || ''),
+                    highlights: [],
+                    qrUrl: cs.qr_url || null,
+                    qrCaption: cs.qr_caption || ''
+                });
+            });
+        }
+
         if (state.latestAnnouncement) {
             slides.push({
                 tag: lb.slide4Tag,
@@ -167,6 +198,8 @@
     function renderSlide() {
         var d = i18n.dict();
         var lb = d.lobby;
+        var h = state.hotel;
+        var isEn = i18n.getLang() === 'en';
         var slides = buildSlides();
         if (state.slideIndex >= slides.length) state.slideIndex = 0;
         var s = slides[state.slideIndex];
@@ -175,11 +208,15 @@
         if ($('lobbyTitle')) $('lobbyTitle').innerText = s.title;
         if ($('lobbyBody')) $('lobbyBody').innerText = s.body;
         if ($('lobbyBadgeText')) $('lobbyBadgeText').innerText = lb.badge;
-        if ($('hotelNameText')) $('hotelNameText').innerText = d.hotelBrand;
-        if ($('brandCityText')) $('brandCityText').innerText = d.cityLabel;
-        if ($('companyNameText')) $('companyNameText').innerText = d.companyName;
-        if ($('companySubText')) $('companySubText').innerText = d.companySub;
-        if ($('weatherCityText')) $('weatherCityText').innerText = d.cityShort || d.cityLabel;
+        if ($('hotelNameText')) $('hotelNameText').innerText = isEn ? (h.hotelNameEn || d.hotelBrand) : (h.hotelNameAr || d.hotelBrand);
+        if ($('brandCityText')) $('brandCityText').innerText = isEn ? (h.cityNameEn || d.cityLabel) : (h.cityNameAr || d.cityLabel);
+        if ($('companyNameText')) $('companyNameText').innerText = isEn ? (h.companyNameEn || d.companyName) : (h.companyNameAr || d.companyName);
+        if ($('companySubText')) $('companySubText').innerText = isEn ? (h.companyNameAr || d.companySub) : (h.companyNameEn || d.companySub);
+        if ($('weatherCityText')) $('weatherCityText').innerText = isEn ? (h.cityNameEn || d.cityShort) : (h.cityNameAr || d.cityShort);
+        var logoUrl = h.hotelLogoUrl || 'assets/maqam-emblem.svg';
+        global.document.querySelectorAll('.brand-emblem, #logoContainer img').forEach(function (im) {
+            im.src = logoUrl;
+        });
         if ($('remoteHint')) $('remoteHint').innerHTML = lb.hintHtml;
 
         var grid = $('lobbyHighlights');
@@ -256,14 +293,7 @@
                 return;
             }
         } catch (e) {}
-        var devId = '';
-        try {
-            devId = global.localStorage.getItem('TV_WEB_DEVICE_ID') || '';
-            if (!devId) {
-                devId = 'lobby-' + Math.random().toString(36).slice(2, 10);
-                global.localStorage.setItem('TV_WEB_DEVICE_ID', devId);
-            }
-        } catch (e2) { devId = 'lobby-web'; }
+        var devId = utils.getScreenDeviceId('lobby');
         var res = await db.sendTvHeartbeat({
             room: '',
             mode: 'lobby',

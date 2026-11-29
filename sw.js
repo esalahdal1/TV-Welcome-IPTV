@@ -1,4 +1,4 @@
-const CACHE_NAME = 'maqam-tvip-v16';
+const CACHE_NAME = 'maqam-tvip-v17';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -7,18 +7,18 @@ const CORE_ASSETS = [
   './vendor/qrcode/qrcode.min.js?v=38',
   './vendor/fontawesome/css/all.min.css?v=38',
   './vendor/fonts/cairo.css?v=36',
-  './css/app.css?v=41',
+  './css/app.css?v=42',
   './3%20small.png',
-  './js/config.js?v=41',
-  './js/i18n.js?v=41',
-  './js/supabase-client.js?v=41',
-  './js/webrtc-cast.js?v=41',
-  './js/widgets.js?v=41',
-  './js/portal.js?v=41',
-  './js/mobile-portal.js?v=41',
-  './js/lobby.js?v=41',
-  './js/staff.js?v=41',
-  './js/main.js?v=41'
+  './js/config.js?v=42',
+  './js/i18n.js?v=42',
+  './js/supabase-client.js?v=42',
+  './js/webrtc-cast.js?v=42',
+  './js/widgets.js?v=42',
+  './js/portal.js?v=42',
+  './js/mobile-portal.js?v=42',
+  './js/lobby.js?v=42',
+  './js/staff.js?v=42',
+  './js/main.js?v=42'
 ];
 
 self.addEventListener('install', (event) => {

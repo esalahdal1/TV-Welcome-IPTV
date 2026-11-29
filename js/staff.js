@@ -9,13 +9,19 @@
 
     var state = {
         pin: '',
-        activeTab: 'rooms', // 'rooms' | 'requests' | 'notifications' | 'settings'
+        activeTab: 'rooms', // 'rooms' | 'screens' | 'requests' | 'notifications' | 'channel1' | 'apps' | 'settings'
         reqFilter: 'pending',
         roomSearch: '',
         roomFilter: 'all', // 'all' | 'occupied' | 'vacant'
         guests: [],
         screens: [],
         iptvChannels: [],
+        fleetData: null,
+        goldenPackages: null,
+        pendingUploadAppKey: '',
+        activeRolloutJobId: '',
+        rolloutPollTimer: null,
+        lobbySlides: [],
         rpcActive: false,
         soundEnabled: true,
         knownPendingIds: null,
@@ -93,6 +99,7 @@
         if (tab === 'requests') loadRequests();
         if (tab === 'notifications') loadNotificationsFeed();
         if (tab === 'channel1') loadChannel1Panel();
+        if (tab === 'apps') loadAppsFleet();
         if (tab === 'settings') loadSettingsForm();
     }
 
@@ -190,6 +197,7 @@
                 '<button type="button" class="admin-btn secondary" data-remote-sid="' + escapeHtml(sid) + '" data-remote-cmd="open_tv" data-remote-lbl="تشغيل القنوات">تشغيل القنوات</button>' +
                 '<button type="button" class="admin-btn secondary" data-remote-sid="' + escapeHtml(sid) + '" data-remote-cmd="open_portal" data-remote-lbl="واجهة الترحيب">واجهة الترحيب</button>' +
                 '<button type="button" class="admin-btn secondary" data-remote-sid="' + escapeHtml(sid) + '" data-remote-cmd="update_apk" data-remote-lbl="تحديث التطبيق">تحديث APK</button>' +
+                (!isLobby && s.room && s.platform === 'android_tv' ? '<button type="button" class="admin-btn secondary" data-clear-apps-room="' + escapeHtml(s.room) + '">مسح جلسات البث</button>' : '') +
                 (!isLobby && s.room ? '<button type="button" class="admin-btn secondary" data-screen-notify="' + escapeHtml(s.room) + '">إشعار</button>' : '') +
                 (!s.online ? '<button type="button" class="admin-btn danger" data-remove-sid="' + escapeHtml(sid) + '">حذف</button>' : '') +
                 '</div>' +
@@ -203,6 +211,21 @@
                     btn.getAttribute('data-remote-cmd') || 'reload',
                     btn.getAttribute('data-remote-lbl') || 'أمر'
                 );
+            });
+        });
+        box.querySelectorAll('button[data-clear-apps-room]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+                var r = btn.getAttribute('data-clear-apps-room') || '';
+                if (!r || !db.staffClearGuestApps) return;
+                if (!global.confirm('مسح تسجيل دخول النزيل من تطبيقات البث (YouTube / Shahid / Prime / Apple TV) في غرفة ' + r + '؟')) return;
+                btn.disabled = true;
+                var res2 = await db.staffClearGuestApps(state.pin, r, false);
+                btn.disabled = false;
+                if (res2 && res2.ok) {
+                    showStaffToast('تم مسح جلسات البث لغرفة ' + r + ' (' + ((res2.cleared || []).length) + ' تطبيقات)', false);
+                } else {
+                    showStaffToast((res2 && (res2.error && res2.error.message || res2.error)) || 'تعذر الاتصال بالشاشة عبر ADB', true);
+                }
             });
         });
         box.querySelectorAll('button[data-screen-notify]').forEach(function (btn) {
@@ -387,7 +410,7 @@
 
     /* --- Tab 2: Requests Management --- */
     async function refreshPendingBadgeAndAlerts() {
-        var res = await db.listRequestsByStatus('pending');
+        var res = await db.listRequestsByStatus('pending', state.pin);
         if (res.error || !Array.isArray(res.data)) return;
         var rows = res.data;
         var badge = $('staffPendingBadge');
@@ -465,7 +488,7 @@
     async function loadRequests() {
         var table = $('requestsTable');
         if (!table) return;
-        var res = await db.listRequestsByStatus(state.reqFilter);
+        var res = await db.listRequestsByStatus(state.reqFilter, state.pin);
         if (res.error) {
             showStaffToast(res.error.message || 'فشل تحميل الطلبات', true);
             return;
@@ -718,7 +741,275 @@
         }
     }
 
-    /* --- Tab 5: Hotel Settings & Security --- */
+    /* --- Tab 5: Centralized App Fleet Manager --- */
+    function renderRolloutJob(job) {
+        var box = $('fleetRolloutJobBox');
+        var titleEl = $('fleetJobTitle');
+        var statsEl = $('fleetJobStats');
+        var barEl = $('fleetJobBar');
+        var pctEl = $('fleetJobPct');
+        var resEl = $('fleetJobResults');
+        if (!box || !job) return;
+        box.style.display = 'grid';
+        var total = Number(job.total) || 1;
+        var done = Number(job.done) || 0;
+        var pct = Math.min(100, Math.round((done / total) * 100));
+        if (titleEl) titleEl.innerText = 'تحديث ' + (job.app_name || '') + (job.version_name ? (' (v' + job.version_name + ')') : '');
+        if (statsEl) {
+            statsEl.innerText = (job.finished ? 'اكتمل • ' : 'جارٍ التوزيع • ') + 'نجح ' + (job.succeeded || 0) + ' / ' + total + (job.failed ? (' • فشل ' + job.failed) : '');
+            statsEl.className = job.failed ? 'staff-tv-pill' : 'staff-tv-pill is-online';
+        }
+        if (barEl) barEl.style.width = pct + '%';
+        if (pctEl) pctEl.innerText = pct + '%';
+        if (resEl && Array.isArray(job.results)) {
+            resEl.innerHTML = job.results.map(function (r) {
+                var cls = r.status === 'success' ? ' is-success' : (r.status === 'failed' ? ' is-failed' : '');
+                var lbl = r.room ? ('غرفة ' + r.room) : (r.screen_id || r.ip);
+                return '<span class="fleet-job-pill' + cls + '" title="' + escapeHtml(r.message || '') + '">' +
+                    escapeHtml(lbl + ': ' + (r.message || r.status)) + '</span>';
+            }).join('');
+        }
+    }
+
+    async function pollRolloutJob() {
+        if (!state.activeRolloutJobId || !db.staffGetRolloutStatus) return;
+        var res = await db.staffGetRolloutStatus(state.pin, state.activeRolloutJobId);
+        if (!res || !res.ok || !res.job) return;
+        renderRolloutJob(res.job);
+        if (res.job.finished) {
+            if (state.rolloutPollTimer) {
+                global.clearInterval(state.rolloutPollTimer);
+                state.rolloutPollTimer = null;
+            }
+            loadAppsFleet();
+            loadScreensMonitor();
+        }
+    }
+
+    function renderAppsFleet() {
+        var grid = $('fleetAppsGrid');
+        var adbBadge = $('fleetAdbBadge');
+        var sumEl = $('fleetSummaryText');
+        var outdatedBadge = $('staffAppsOutdatedBadge');
+        var data = state.fleetData;
+        if (!data || !Array.isArray(data.apps)) return;
+
+        var totalOutdated = 0;
+        data.apps.forEach(function (a) {
+            if (a.repo_available && a.fleet) totalOutdated += (a.fleet.outdated || 0) + (a.fleet.missing || 0);
+        });
+        if (outdatedBadge) {
+            outdatedBadge.innerText = String(totalOutdated);
+            outdatedBadge.style.display = totalOutdated > 0 ? 'inline-flex' : 'none';
+        }
+        if (adbBadge) {
+            adbBadge.className = data.adb_available ? 'staff-tv-pill is-online' : 'staff-tv-pill is-offline';
+            adbBadge.innerText = data.adb_available ? 'ADB جاهز للتثبيت الصامت' : 'ADB غير مثبّت على السيرفر';
+        }
+        if (sumEl) {
+            sumEl.innerText = 'عدد شاشات Android TV المسجلة: ' + (data.total_tvs || 0) +
+                ' • ارفع الحزمة أو اسحبها من الشاشة المرجعية ثم اختبر على شاشة واحدة وبثها للكل.';
+        }
+        if ($('fleetGoldenIpInput') && !$('fleetGoldenIpInput').value && data.golden_tv_ip) {
+            $('fleetGoldenIpInput').value = data.golden_tv_ip;
+        }
+        if (!grid) return;
+
+        grid.innerHTML = data.apps.map(function (a) {
+            var repo = a.repo;
+            var fleet = a.fleet || { total_tvs: 0, installed: 0, uptodate: 0, outdated: 0, missing: 0, tvs: [] };
+            var covPct = fleet.total_tvs > 0 ? Math.round((fleet.uptodate / fleet.total_tvs) * 100) : 0;
+            var goldenApp = state.goldenPackages && state.goldenPackages[a.key];
+            var repoText = repo
+                ? ('السيرفر: <strong dir="ltr">v' + escapeHtml(repo.version_name) + '</strong> (' + escapeHtml(String(repo.version_code || '—')) + ') • ' +
+                    (repo.split_count > 1 ? ('حزمة Split (' + repo.split_count + ' ملفات) • ') : '') +
+                    ((Number(repo.size) || 0) / (1024 * 1024)).toFixed(1) + ' MB')
+                : 'لا توجد نسخة محفوظة بالسيرفر بعد';
+            var goldenLine = goldenApp
+                ? ('<br>الشاشة المرجعية: <strong dir="ltr" style="color:#2dd4bf">v' + escapeHtml(goldenApp.version_name || '—') +
+                    '</strong> (' + escapeHtml(String(goldenApp.version_code || 0)) + ')')
+                : '';
+            var tvOptions = (fleet.tvs || []).map(function (t) {
+                var lbl = (t.room ? ('غرفة ' + t.room) : t.screen_id) + (t.ip ? (' (' + t.ip + ')') : '') + ' [' + (t.version_name || 'غير مثبت') + ']';
+                return '<option value="' + escapeHtml(t.screen_id) + '">' + escapeHtml(lbl) + '</option>';
+            }).join('');
+            var needRollout = (fleet.outdated || 0) + (fleet.missing || 0);
+            var hasWarn = a.repo_available && needRollout > 0;
+
+            return '<div class="fleet-app-card' + (hasWarn ? ' has-outdated' : '') + '">' +
+                '<div class="staff-screen-head">' +
+                '<div class="fleet-app-title">' + escapeHtml(a.name_ar) + '</div>' +
+                '<span class="staff-tv-pill' + (hasWarn ? '' : ' is-online') + '">' +
+                escapeHtml(fleet.uptodate + ' / ' + fleet.total_tvs + ' محدّث') + '</span>' +
+                '</div>' +
+                '<div class="fleet-app-meta">' + repoText + goldenLine +
+                '<br>' + escapeHtml(a.notes || '') +
+                '<br>مثبّت: <strong>' + fleet.installed + '</strong> • قديم: <strong>' + fleet.outdated + '</strong> • غير مثبّت: <strong>' + fleet.missing + '</strong></div>' +
+                '<div class="fleet-cov-bar"><div class="fleet-cov-fill" style="width:' + covPct + '%"></div></div>' +
+                '<div class="fleet-app-actions">' +
+                '<button type="button" class="admin-btn secondary" data-fleet-upload="' + escapeHtml(a.key) + '"><i class="fas fa-upload"></i> رفع APK/ZIP</button>' +
+                '<button type="button" class="admin-btn secondary" data-fleet-pull="' + escapeHtml(a.key) + '"><i class="fas fa-download"></i> سحب من المرجعية</button>' +
+                '</div>' +
+                (fleet.tvs && fleet.tvs.length > 0
+                    ? ('<div class="fleet-test-row">' +
+                        '<select data-fleet-test-select="' + escapeHtml(a.key) + '">' + tvOptions + '</select>' +
+                        '<button type="button" class="admin-btn secondary" data-fleet-test="' + escapeHtml(a.key) + '">تجربة على شاشة</button>' +
+                        '<button type="button" class="admin-btn" data-fleet-rollout="' + escapeHtml(a.key) + '">بث للكل (' + needRollout + ')</button>' +
+                        '</div>')
+                    : '<div class="staff-section-note">ستظهر أزرار البث فور اتصال شاشات Android TV.</div>') +
+                '</div>';
+        }).join('');
+
+        grid.querySelectorAll('button[data-fleet-upload]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                state.pendingUploadAppKey = btn.getAttribute('data-fleet-upload') || '';
+                if ($('fleetAppFileInput')) $('fleetAppFileInput').click();
+            });
+        });
+        grid.querySelectorAll('button[data-fleet-pull]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+                var key = btn.getAttribute('data-fleet-pull') || '';
+                var gIp = ($('fleetGoldenIpInput') && $('fleetGoldenIpInput').value || '').trim();
+                if (!gIp) {
+                    showStaffToast('أدخل عنوان IP الشاشة المرجعية أولاً', true);
+                    return;
+                }
+                btn.disabled = true;
+                showStaffToast('جارٍ سحب الحزمة من الشاشة المرجعية ' + gIp + '...', false);
+                var res = await db.staffPullGoldenApp(state.pin, key, gIp);
+                btn.disabled = false;
+                if (res && res.ok) {
+                    showStaffToast('تم حفظ حزمة ' + key + ' من الشاشة المرجعية بنجاح!', false);
+                    loadAppsFleet();
+                } else {
+                    showStaffToast((res && res.error && res.error.message) || 'تعذر السحب من الشاشة المرجعية', true);
+                }
+            });
+        });
+        grid.querySelectorAll('button[data-fleet-test]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var key = btn.getAttribute('data-fleet-test') || '';
+                var sel = grid.querySelector('select[data-fleet-test-select="' + key + '"]');
+                var sid = sel ? sel.value : '';
+                if (!sid) return;
+                startFleetRollout(key, 'test_one', sid);
+            });
+        });
+        grid.querySelectorAll('button[data-fleet-rollout]').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var key = btn.getAttribute('data-fleet-rollout') || '';
+                if (!global.confirm('تأكيد بث وتثبيت هذا التطبيق على جميع الشاشات غير المحدّثة؟')) return;
+                startFleetRollout(key, 'all_outdated', '');
+            });
+        });
+    }
+
+    async function loadAppsFleet() {
+        if (!db.staffGetAppsStatus || !state.pin) return;
+        var res = await db.staffGetAppsStatus(state.pin);
+        if (!res || !res.ok) return;
+        state.fleetData = res;
+        renderAppsFleet();
+    }
+
+    async function startFleetRollout(appKey, mode, targetSid) {
+        if (!db.staffStartRollout) return;
+        var res = await db.staffStartRollout(state.pin, appKey, mode, targetSid);
+        if (!res || !res.ok || !res.job) {
+            showStaffToast((res && res.error && res.error.message) || 'تعذر بدء التحديث الجماعي', true);
+            return;
+        }
+        state.activeRolloutJobId = res.job.id;
+        renderRolloutJob(res.job);
+        if (state.rolloutPollTimer) global.clearInterval(state.rolloutPollTimer);
+        state.rolloutPollTimer = global.setInterval(pollRolloutJob, 2000);
+    }
+
+    async function uploadFleetBundleFile(file) {
+        if (!file || !state.pendingUploadAppKey || !db.staffUploadFleetApp) return;
+        var key = state.pendingUploadAppKey;
+        showStaffToast('جارٍ رفع حزمة ' + key + ' وتحليل Manifest...', false);
+        var res = await db.staffUploadFleetApp(state.pin, key, file, file.name, null);
+        if (res && res.ok) {
+            showStaffToast('تم حفظ الحزمة (' + (res.app && res.app.version_name || '') + ') بنجاح!', false);
+            loadAppsFleet();
+        } else {
+            showStaffToast((res && res.error && res.error.message) || 'فشل رفع حزمة التطبيق', true);
+        }
+    }
+
+    async function checkFleetUpdates() {
+        if (!db.staffCheckAppUpdates) return;
+        var gIp = ($('fleetGoldenIpInput') && $('fleetGoldenIpInput').value || '').trim();
+        var stEl = $('fleetGithubStatus');
+        if (stEl) stEl.innerText = 'جارٍ فحص تحديثات GitHub والشاشة المرجعية...';
+        var res = await db.staffCheckAppUpdates(state.pin, gIp);
+        if (!res || !res.ok) {
+            if (stEl) stEl.innerText = 'تعذر إتمام الفحص';
+            return;
+        }
+        if (res.golden_packages) {
+            state.goldenPackages = res.golden_packages;
+            renderAppsFleet();
+        }
+        var parts = [];
+        if (res.github_maqam && res.github_maqam.ok) {
+            var mb = ((Number(res.github_maqam.size) || 0) / (1024 * 1024)).toFixed(1);
+            parts.push('GitHub (MAQAM TV): ' + (res.github_maqam.asset_name || 'APK') + ' (' + mb + ' MB)');
+        } else if (res.github_error) {
+            parts.push('GitHub: غير متاح حالياً');
+        }
+        if (res.golden_packages) parts.push('تمت قراءة إصدارات الشاشة المرجعية بنجاح ✓');
+        else if (res.golden_error) parts.push('الشاشة المرجعية: ' + res.golden_error);
+        if (stEl) stEl.innerText = parts.join(' • ');
+    }
+
+    /* --- Tab 6: Hotel Settings, Logo, Lobby Slides, Backups & Security --- */
+    function renderLobbySlidesEditor() {
+        var box = $('lobbySlidesList');
+        if (!box) return;
+        if (!Array.isArray(state.lobbySlides) || state.lobbySlides.length === 0) {
+            box.innerHTML = '<div class="staff-section-note">لا توجد شرائح مخصصة مضافة بعد — تعرض الشاشة شرائح الفندق الافتراضية تلقائياً.</div>';
+            return;
+        }
+        box.innerHTML = state.lobbySlides.map(function (s, idx) {
+            return '<div class="staff-mini-row">' +
+                '<div><strong>' + escapeHtml(s.tag_ar || 'عرض') + ': ' + escapeHtml(s.title_ar || '') + '</strong>' +
+                '<div class="staff-section-note">' + escapeHtml(s.body_ar || '') + '</div></div>' +
+                '<button type="button" class="admin-btn danger" data-del-slide="' + idx + '">حذف</button>' +
+                '</div>';
+        }).join('');
+        box.querySelectorAll('button[data-del-slide]').forEach(function (btn) {
+            btn.addEventListener('click', async function () {
+                var idx = Number(btn.getAttribute('data-del-slide'));
+                if (isNaN(idx) || !state.lobbySlides[idx]) return;
+                state.lobbySlides.splice(idx, 1);
+                var res = await db.staffSaveLobbySlides(state.pin, state.lobbySlides);
+                if (res && res.ok) {
+                    state.lobbySlides = res.slides || state.lobbySlides;
+                    renderLobbySlidesEditor();
+                    showStaffToast('تم تحديث شرائح الصالات', false);
+                }
+            });
+        });
+    }
+
+    function renderBackupsList(list) {
+        var box = $('backupListBox');
+        if (!box) return;
+        if (!Array.isArray(list) || list.length === 0) {
+            box.innerHTML = '';
+            return;
+        }
+        box.innerHTML = list.slice(0, 5).map(function (b) {
+            var kb = ((Number(b.size) || 0) / 1024).toFixed(1);
+            return '<div class="staff-mini-row">' +
+                '<span dir="ltr">' + escapeHtml(b.filename || '') + '</span>' +
+                '<span>' + escapeHtml(kb + ' KB') + '</span>' +
+                '</div>';
+        }).join('');
+    }
+
     function renderApkInfo(info) {
         var metaEl = $('apkMetaText');
         var linkEl = $('apkDownloadLink');
@@ -780,30 +1071,58 @@
     async function loadSettingsForm() {
         var h = cfg.HOTEL_DEFAULTS;
         var remote = await db.fetchHotelSettings();
+        if ($('setHotelNameAr')) $('setHotelNameAr').value = (remote && remote.hotel_name_ar) || h.hotelNameAr;
+        if ($('setHotelNameEn')) $('setHotelNameEn').value = (remote && remote.hotel_name_en) || h.hotelNameEn;
         if ($('setWifiName')) $('setWifiName').value = (remote && remote.wifi_name) || h.wifiName;
         if ($('setWifiPass')) $('setWifiPass').value = (remote && remote.wifi_pass) || h.wifiPass;
         if ($('setReceptionExt')) $('setReceptionExt').value = (remote && remote.reception_ext) || h.receptionExt;
         if ($('setBreakfast')) $('setBreakfast').value = (remote && remote.breakfast_hours) || h.breakfastHours;
         if ($('setCheckout')) $('setCheckout').value = (remote && remote.checkout_time) || h.checkoutTime;
+        if ($('setCityNameAr')) $('setCityNameAr').value = (remote && remote.city_name_ar) || h.cityNameAr;
+        if ($('setCityNameEn')) $('setCityNameEn').value = (remote && remote.city_name_en) || h.cityNameEn;
+        if ($('setPrayerCity')) $('setPrayerCity').value = (remote && remote.prayer_city) || h.city;
+        if ($('setLat')) $('setLat').value = (remote && remote.lat) || String(h.lat);
+        if ($('setLon')) $('setLon').value = (remote && remote.lon) || String(h.lon);
         if ($('setIptvM3u')) $('setIptvM3u').value = (remote && remote.iptv_m3u_url) || '';
+        if ($('setAutoClearCheckout')) $('setAutoClearCheckout').checked = String(remote && remote.auto_clear_apps_checkout || '0') === '1';
+        if ($('staffLogoPreview')) $('staffLogoPreview').src = (remote && remote.hotel_logo_url) || 'assets/maqam-emblem.svg';
+        state.lobbySlides = (remote && Array.isArray(remote.lobby_slides)) ? remote.lobby_slides : [];
+        renderLobbySlidesEditor();
         loadApkInfo();
+        if (db.staffListBackups) {
+            db.staffListBackups(state.pin).then(function (bRes) {
+                if (bRes && bRes.ok) renderBackupsList(bRes.backups || []);
+            }).catch(function () {});
+        }
     }
 
     async function saveHotelSettings() {
         var status = $('settingsSaveStatus');
         if (status) status.innerText = 'جارٍ الحفظ...';
-        var res = await db.staffUpdateHotelSettings(state.pin, {
+        var payload = {
+            hotel_name_ar: ($('setHotelNameAr') && $('setHotelNameAr').value || '').trim(),
+            hotel_name_en: ($('setHotelNameEn') && $('setHotelNameEn').value || '').trim(),
             wifi_name: ($('setWifiName') && $('setWifiName').value || '').trim(),
             wifi_pass: ($('setWifiPass') && $('setWifiPass').value || '').trim(),
             reception_ext: ($('setReceptionExt') && $('setReceptionExt').value || '').trim(),
             breakfast_hours: ($('setBreakfast') && $('setBreakfast').value || '').trim(),
             checkout_time: ($('setCheckout') && $('setCheckout').value || '').trim(),
-            iptv_m3u_url: ($('setIptvM3u') && $('setIptvM3u').value || '').trim()
-        });
+            city_name_ar: ($('setCityNameAr') && $('setCityNameAr').value || '').trim(),
+            city_name_en: ($('setCityNameEn') && $('setCityNameEn').value || '').trim(),
+            prayer_city: ($('setPrayerCity') && $('setPrayerCity').value || '').trim(),
+            lat: ($('setLat') && $('setLat').value || '').trim(),
+            lon: ($('setLon') && $('setLon').value || '').trim(),
+            iptv_m3u_url: ($('setIptvM3u') && $('setIptvM3u').value || '').trim(),
+            auto_clear_apps_checkout: ($('setAutoClearCheckout') && $('setAutoClearCheckout').checked) ? '1' : '0'
+        };
+        var techPin = utils.normalizeDigits(($('setTechPin') && $('setTechPin').value || '').trim());
+        if (techPin.length >= 4) payload.tech_pin = techPin;
+        var res = await db.staffUpdateHotelSettings(state.pin, payload);
         if (res.error) {
             if (status) status.innerText = res.error.message || 'فشل الحفظ';
             return;
         }
+        if ($('setTechPin')) $('setTechPin').value = '';
         if (status) status.innerText = 'تم حفظ إعدادات الفندق وتحديثها للشاشات';
         showStaffToast('تم تحديث إعدادات الفندق بنجاح', false);
     }
@@ -856,6 +1175,7 @@
         setTab(state.activeTab);
         refreshPendingBadgeAndAlerts();
         loadScreensMonitor();
+        loadAppsFleet();
         if (!state.pollTimer) {
             state.pollTimer = global.setInterval(function () {
                 refreshPendingBadgeAndAlerts();
@@ -893,7 +1213,9 @@
                 if (!res.ok) {
                     if (loginErr) {
                         loginErr.style.display = 'block';
-                        loginErr.innerText = 'الرمز غير صحيح';
+                        loginErr.innerText = (res.rateLimited && res.error && res.error.message)
+                            ? res.error.message
+                            : 'الرمز غير صحيح';
                     }
                     return;
                 }
@@ -1037,6 +1359,102 @@
             }
             if ($('saveSettingsBtn')) $('saveSettingsBtn').addEventListener('click', saveHotelSettings);
             if ($('changePinBtn')) $('changePinBtn').addEventListener('click', changeStaffPin);
+            document.querySelectorAll('[data-city-preset]').forEach(function (btn) {
+                btn.addEventListener('click', function () {
+                    var parts = (btn.getAttribute('data-city-preset') || '').split('|');
+                    if (parts.length < 6) return;
+                    if ($('setPrayerCity')) $('setPrayerCity').value = parts[0];
+                    if ($('setLat')) $('setLat').value = parts[2];
+                    if ($('setLon')) $('setLon').value = parts[3];
+                    if ($('setCityNameAr')) $('setCityNameAr').value = parts[4];
+                    if ($('setCityNameEn')) $('setCityNameEn').value = parts[5];
+                });
+            });
+            if ($('hotelLogoUploadBtn') && $('hotelLogoInput')) {
+                $('hotelLogoUploadBtn').addEventListener('click', function () { $('hotelLogoInput').click(); });
+                $('hotelLogoInput').addEventListener('change', async function () {
+                    var f = $('hotelLogoInput').files && $('hotelLogoInput').files[0];
+                    $('hotelLogoInput').value = '';
+                    if (!f || !db.staffUploadHotelLogo) return;
+                    var res = await db.staffUploadHotelLogo(state.pin, f, f.name, null);
+                    if (res && res.ok) {
+                        if ($('staffLogoPreview') && res.logo_url) $('staffLogoPreview').src = res.logo_url;
+                        if ($('hotelLogoStatus')) $('hotelLogoStatus').innerText = 'تم تحديث شعار الفندق على جميع الشاشات';
+                        showStaffToast('تم تحديث شعار الفندق بنجاح', false);
+                    } else {
+                        showStaffToast((res && res.error && res.error.message) || 'تعذر رفع الشعار', true);
+                    }
+                });
+            }
+            if ($('hotelLogoDeleteBtn')) {
+                $('hotelLogoDeleteBtn').addEventListener('click', async function () {
+                    if (!db.staffDeleteHotelLogo) return;
+                    var res = await db.staffDeleteHotelLogo(state.pin);
+                    if (res && res.ok) {
+                        if ($('staffLogoPreview')) $('staffLogoPreview').src = 'assets/maqam-emblem.svg';
+                        if ($('hotelLogoStatus')) $('hotelLogoStatus').innerText = 'تمت استعادة شعار MAQAM الافتراضي';
+                    }
+                });
+            }
+            if ($('lobbySlideAddBtn')) {
+                $('lobbySlideAddBtn').addEventListener('click', async function () {
+                    var tag = ($('lobbySlideTagInput') && $('lobbySlideTagInput').value || '').trim() || 'عرض خاص';
+                    var title = ($('lobbySlideTitleInput') && $('lobbySlideTitleInput').value || '').trim();
+                    var bodyTxt = ($('lobbySlideBodyInput') && $('lobbySlideBodyInput').value || '').trim();
+                    if (!title && !bodyTxt) {
+                        showStaffToast('أدخل عنوان أو نص الشريحة', true);
+                        return;
+                    }
+                    state.lobbySlides.push({ tag_ar: tag, tag_en: tag, title_ar: title, title_en: title, body_ar: bodyTxt, body_en: bodyTxt, enabled: true });
+                    var res = await db.staffSaveLobbySlides(state.pin, state.lobbySlides);
+                    if (res && res.ok) {
+                        state.lobbySlides = res.slides || state.lobbySlides;
+                        if ($('lobbySlideTitleInput')) $('lobbySlideTitleInput').value = '';
+                        if ($('lobbySlideBodyInput')) $('lobbySlideBodyInput').value = '';
+                        renderLobbySlidesEditor();
+                        showStaffToast('تمت إضافة الشريحة لشاشات الصالات', false);
+                    }
+                });
+            }
+            if ($('backupNowBtn')) {
+                $('backupNowBtn').addEventListener('click', async function () {
+                    if (!db.staffRunBackupNow) return;
+                    var res = await db.staffRunBackupNow(state.pin);
+                    if (res && res.ok) {
+                        renderBackupsList(res.backups || []);
+                        showStaffToast('تم حفظ نسخة احتياطية جديدة بنجاح', false);
+                    }
+                });
+            }
+            if ($('fleetSaveGoldenBtn')) {
+                $('fleetSaveGoldenBtn').addEventListener('click', async function () {
+                    var ipVal = ($('fleetGoldenIpInput') && $('fleetGoldenIpInput').value || '').trim();
+                    var res = await db.staffUpdateHotelSettings(state.pin, { golden_tv_ip: ipVal });
+                    if (!res.error) showStaffToast('تم حفظ عنوان الشاشة المرجعية', false);
+                    else showStaffToast(res.error.message || 'تعذر الحفظ', true);
+                });
+            }
+            if ($('fleetCheckUpdatesBtn')) $('fleetCheckUpdatesBtn').addEventListener('click', checkFleetUpdates);
+            if ($('fleetFetchGithubBtn')) {
+                $('fleetFetchGithubBtn').addEventListener('click', async function () {
+                    if (!db.staffFetchGithubMaqam) return;
+                    showStaffToast('جارٍ تنزيل أحدث نسخة MAQAM TV من GitHub إلى السيرفر...', false);
+                    var res = await db.staffFetchGithubMaqam(state.pin);
+                    if (res && res.ok) {
+                        showStaffToast('تم جلب MAQAM TV v' + (res.app && res.app.version_name || '') + ' إلى السيرفر بنجاح!', false);
+                        loadAppsFleet();
+                    } else {
+                        showStaffToast((res && res.error && res.error.message) || 'تعذر الجلب من GitHub', true);
+                    }
+                });
+            }
+            if ($('fleetAppFileInput')) {
+                $('fleetAppFileInput').addEventListener('change', function () {
+                    var f = $('fleetAppFileInput').files && $('fleetAppFileInput').files[0];
+                    $('fleetAppFileInput').value = '';
+                    if (f) uploadFleetBundleFile(f);
+                });
+            }
             if ($('apkUploadBtn') && $('apkFileInput')) {
                 $('apkUploadBtn').addEventListener('click', function () {
                     $('apkFileInput').click();

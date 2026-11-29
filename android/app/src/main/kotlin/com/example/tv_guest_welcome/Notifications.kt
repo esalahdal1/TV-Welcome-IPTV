@@ -211,6 +211,7 @@ object Notifications {
             val base = "${localBase}api/notifications".toHttpUrl().newBuilder()
             base.addQueryParameter("room", roomNumber ?: "")
             base.addQueryParameter("latest", "1")
+            base.addQueryParameter("device_id", TvMonitor.getOrCreateDeviceId(context))
             val req = Request.Builder().url(base.build()).build()
             return runCatching {
                 client.newCall(req).execute().use { resp ->
@@ -279,6 +280,7 @@ object Notifications {
         if (localBase != null) {
             val base = "${localBase}api/notifications".toHttpUrl().newBuilder()
             base.addQueryParameter("room", roomNumber ?: "")
+            base.addQueryParameter("device_id", TvMonitor.getOrCreateDeviceId(context))
             if (!lastSeen.isNullOrEmpty()) base.addQueryParameter("after", lastSeen)
             val req = Request.Builder().url(base.build()).build()
             val body = runCatching {

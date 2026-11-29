@@ -2591,3 +2591,178 @@ body.is-mobile-mode {
     font-size: 12px;
     height: auto;
 }
+
+.staff-fleet-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+    align-items: center;
+}
+
+.staff-fleet-toolbar input {
+    flex: 1;
+    min-width: 220px;
+}
+
+.fleet-apps-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 12px;
+}
+
+.fleet-app-card {
+    background: rgba(15, 22, 36, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    border-radius: 14px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+}
+
+.fleet-app-card.has-outdated {
+    border-color: rgba(229, 193, 88, 0.48);
+}
+
+.fleet-app-title {
+    font-size: 15px;
+    font-weight: 800;
+    color: var(--gold);
+}
+
+.fleet-app-meta {
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.55;
+}
+
+.fleet-cov-bar {
+    height: 7px;
+    background: rgba(255, 255, 255, 0.08);
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.fleet-cov-fill {
+    height: 100%;
+    background: linear-gradient(90deg, var(--teal), var(--gold));
+    border-radius: 999px;
+}
+
+.fleet-app-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+}
+
+.fleet-app-actions .admin-btn {
+    padding: 6px 10px;
+    font-size: 12px;
+    height: auto;
+}
+
+.fleet-test-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+.fleet-test-row select {
+    flex: 1;
+    min-width: 140px;
+    padding: 6px 8px;
+    font-size: 12px;
+}
+
+.fleet-job-results {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.fleet-job-pill {
+    font-size: 11.5px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.05);
+}
+
+.fleet-job-pill.is-success {
+    border-color: rgba(45, 212, 191, 0.45);
+    color: #5eead4;
+}
+
+.fleet-job-pill.is-failed {
+    border-color: rgba(248, 113, 113, 0.5);
+    color: #fca5a5;
+}
+
+.staff-city-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+    margin: 6px 0 8px;
+}
+
+.staff-geo-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+}
+
+.staff-check-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    margin: 8px 0;
+    cursor: pointer;
+}
+
+.staff-logo-box {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 8px;
+    flex-wrap: wrap;
+}
+
+.staff-logo-box img {
+    width: 54px;
+    height: 54px;
+    object-fit: contain;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(229, 193, 88, 0.3);
+    padding: 4px;
+}
+
+.staff-lobby-add {
+    display: grid;
+    gap: 7px;
+    margin-top: 8px;
+}
+
+.staff-lobby-slides-list, .staff-backup-list {
+    display: grid;
+    gap: 7px;
+    margin-top: 10px;
+}
+
+.staff-mini-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 12px;
+}

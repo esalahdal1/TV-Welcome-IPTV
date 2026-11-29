@@ -126,7 +126,10 @@
             return;
         }
 
-        var rows = await db.fetchNewNotifications(cfg.ROOM, lastSeen);
+        var rows = await db.fetchNewNotifications(cfg.ROOM, lastSeen, {
+            pin: cfg.PIN_PARAM || state.roomPin,
+            deviceId: utils.getScreenDeviceId(cfg.IS_LOBBY ? 'lobby' : (cfg.IS_SIMULATOR ? 'sim' : 'web'))
+        });
         if (!rows || rows.length === 0) return;
 
         var maxTs = lastSeen;
@@ -181,15 +184,27 @@
 
         var remote = await db.fetchHotelSettings();
         if (!remote) return;
+        state.hotel.hotelNameAr = remote.hotel_name_ar || state.hotel.hotelNameAr;
+        state.hotel.hotelNameEn = remote.hotel_name_en || state.hotel.hotelNameEn;
+        state.hotel.companyNameAr = remote.company_name_ar || state.hotel.companyNameAr;
+        state.hotel.companyNameEn = remote.company_name_en || state.hotel.companyNameEn;
+        state.hotel.cityNameAr = remote.city_name_ar || state.hotel.cityNameAr;
+        state.hotel.cityNameEn = remote.city_name_en || state.hotel.cityNameEn;
+        state.hotel.prayerCity = remote.prayer_city || state.hotel.city;
+        state.hotel.prayerCountry = remote.prayer_country || state.hotel.country;
+        state.hotel.lat = remote.lat || state.hotel.lat;
+        state.hotel.lon = remote.lon || state.hotel.lon;
         state.hotel.wifiName = remote.wifi_name || state.hotel.wifiName;
         state.hotel.wifiPass = remote.wifi_pass || state.hotel.wifiPass;
         state.hotel.receptionExt = remote.reception_ext || state.hotel.receptionExt;
         state.hotel.breakfastHours = remote.breakfast_hours || state.hotel.breakfastHours;
         state.hotel.checkoutTime = remote.checkout_time || state.hotel.checkoutTime;
+        state.hotel.hotelLogoUrl = remote.hotel_logo_url || null;
         cfg.PUBLIC_URL = (remote.public_url && /^https?:\/\//i.test(remote.public_url))
             ? String(remote.public_url).replace(/\/+$/, '')
             : null;
         try { global.localStorage.setItem('HOTEL_SETTINGS_CACHE', JSON.stringify(state.hotel)); } catch (e2) { }
+        applyLanguageToDom();
         if (state.activeOverlay === 'guide') renderGuideModal();
         if (state.activeOverlay === 'cast') renderCastModal();
     }
@@ -207,7 +222,11 @@
         var prevName = state.guestNameValue;
         var wasLoaded = state.hasLoadedGuest;
         var cacheKey = 'GUEST_NAME_CACHE_' + cfg.ROOM;
-        var profile = await db.fetchGuestProfile(cfg.ROOM);
+        var screenDevId = utils.getScreenDeviceId(cfg.IS_SIMULATOR ? 'sim' : 'web');
+        var profile = await db.fetchGuestProfile(cfg.ROOM, {
+            pin: cfg.PIN_PARAM || state.roomPin,
+            deviceId: screenDevId
+        });
 
         if (profile && profile._offline) {
             try {
@@ -229,7 +248,7 @@
             state.roomPin = String(profile.cast_pin).trim();
             try { global.localStorage.setItem('ROOM_CAST_PIN_' + cfg.ROOM, state.roomPin); } catch (e3) { }
         } else if (profile === null) {
-            db.syncTvPin(cfg.ROOM, state.roomPin);
+            await db.syncTvPin(cfg.ROOM, state.roomPin, screenDevId);
         }
         if (!state.manualLangOverride && profile && (profile.preferred_lang === 'ar' || profile.preferred_lang === 'en')) {
             if (profile.preferred_lang !== i18n.getLang()) {
@@ -523,14 +542,15 @@
 
     function applyLanguageToDom() {
         var d = i18n.dict();
+        var isEn = i18n.getLang() === 'en';
         var setText = function (id, txt) {
             var el = $(id);
             if (el) el.innerText = txt;
         };
 
-        setText('hotelNameText', d.hotelBrand);
-        setText('brandCityText', d.cityLabel);
-        setText('weatherCityText', d.cityShort || d.cityLabel);
+        setText('hotelNameText', isEn ? (state.hotel.hotelNameEn || d.hotelBrand) : (state.hotel.hotelNameAr || d.hotelBrand));
+        setText('brandCityText', isEn ? (state.hotel.cityNameEn || d.cityLabel) : (state.hotel.cityNameAr || d.cityLabel));
+        setText('weatherCityText', isEn ? (state.hotel.cityNameEn || d.cityShort || d.cityLabel) : (state.hotel.cityNameAr || d.cityShort || d.cityLabel));
         setText('roomLabelText', d.roomLabel);
         setText('roomPinLabelText', d.roomPinPillLabel);
         setText('stayLabelText', d.stayLabel);
@@ -540,8 +560,12 @@
         setText('heroServicesLabel', d.heroServicesLabel);
         setText('heroQrTitle', d.heroQrLabel);
         setText('heroQrSub', d.heroQrSub);
-        setText('companyNameText', d.companyName);
-        setText('companySubText', d.companySub);
+        setText('companyNameText', isEn ? (state.hotel.companyNameEn || d.companyName) : (state.hotel.companyNameAr || d.companyName));
+        setText('companySubText', isEn ? (state.hotel.companyNameAr || d.companySub) : (state.hotel.companyNameEn || d.companySub));
+        var logoUrl = state.hotel.hotelLogoUrl || 'assets/maqam-emblem.svg';
+        global.document.querySelectorAll('.brand-emblem, #logoContainer img').forEach(function (im) {
+            im.src = logoUrl;
+        });
 
         var hintEl = $('remoteHint');
         if (hintEl) hintEl.innerHTML = d.remoteHintHtml;
@@ -634,7 +658,10 @@
             listEl.innerHTML = '<div class="recent-empty">' + escapeHtml(d.recentRequestsEmpty) + '</div>';
             return;
         }
-        var rows = await db.listRoomRequests(cfg.ROOM);
+        var rows = await db.listRoomRequests(cfg.ROOM, {
+            pin: cfg.PIN_PARAM || state.roomPin,
+            deviceId: utils.getScreenDeviceId(cfg.IS_SIMULATOR ? 'sim' : 'web')
+        });
         if (!rows || rows.length === 0) {
             listEl.innerHTML = '<div class="recent-empty">' + escapeHtml(d.recentRequestsEmpty) + '</div>';
             return;
@@ -718,7 +745,10 @@
             statusEl.innerText = d.servicesSending;
         }
 
-        var res = await db.insertGuestRequest(cfg.ROOM, req.ar);
+        var res = await db.insertGuestRequest(cfg.ROOM, req.ar, {
+            pin: cfg.PIN_PARAM || state.roomPin,
+            deviceId: utils.getScreenDeviceId(cfg.IS_SIMULATOR ? 'sim' : 'web')
+        });
         if (res && res.error) {
             if (statusEl) {
                 statusEl.className = 'service-status is-error';
@@ -1105,21 +1135,14 @@
 
     async function sendWebScreenHeartbeat() {
         if (cfg.IS_ADMIN || cfg.IS_RECEPTION || cfg.IS_GUEST_MOBILE || cfg.IS_LOBBY) return;
-        if (!cfg.IS_SIMULATOR && !cfg.IS_WEB_TV) return;
+        if (!cfg.IS_SIMULATOR && !cfg.IS_WEB_TV && !cfg.ROOM) return;
         if (!db || !db.sendTvHeartbeat) return;
         try {
             if (global.TVIP && typeof global.TVIP.hasNativeMonitor === 'function' && global.TVIP.hasNativeMonitor()) {
                 return;
             }
         } catch (e) {}
-        var devId = '';
-        try {
-            devId = global.localStorage.getItem('TV_WEB_DEVICE_ID') || '';
-            if (!devId) {
-                devId = 'web-' + Math.random().toString(36).slice(2, 10);
-                global.localStorage.setItem('TV_WEB_DEVICE_ID', devId);
-            }
-        } catch (e2) { devId = 'web-tv'; }
+        var devId = utils.getScreenDeviceId(cfg.IS_SIMULATOR ? 'sim' : 'web');
         var st = 'portal';
         if (state.webrtcStreaming) {
             if (state.castMode === 'live_tv') st = 'live_tv';
@@ -1162,10 +1185,13 @@
             });
 
             fetchHotelSettings();
-            fetchGuest().finally(function () {
-                syncWebrtcReceiver();
-                sendWebScreenHeartbeat();
-            });
+            Promise.resolve(sendWebScreenHeartbeat())
+                .catch(function () {})
+                .finally(function () {
+                    fetchGuest().finally(function () {
+                        syncWebrtcReceiver();
+                    });
+                });
             global.setInterval(fetchGuest, 10000);
             global.setInterval(sendWebScreenHeartbeat, 14000);
             global.setInterval(fetchHotelSettings, 120000);

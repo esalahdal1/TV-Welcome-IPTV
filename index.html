@@ -7,7 +7,7 @@
     <link rel="icon" href="assets/maqam-emblem.svg" type="image/svg+xml">
     <script src="vendor/qrcode/qrcode.min.js?v=38"></script>
     <link rel="stylesheet" href="vendor/fontawesome/css/all.min.css?v=38">
-    <link rel="stylesheet" href="css/app.css?v=41">
+    <link rel="stylesheet" href="css/app.css?v=42">
 </head>
 <body>
     <div class="animated-bg"></div>
@@ -355,6 +355,10 @@
                     </button>
                     <button type="button" class="tab-btn" data-staff-tab="notifications">الإشعارات</button>
                     <button type="button" class="tab-btn" data-staff-tab="channel1">القنوات التلفزيونية</button>
+                    <button type="button" class="tab-btn" data-staff-tab="apps">
+                        تطبيقات الشاشات
+                        <span id="staffAppsOutdatedBadge" class="staff-count-badge" style="display:none">0</span>
+                    </button>
                     <button type="button" class="tab-btn" data-staff-tab="settings">إعدادات الفندق والأمان</button>
                 </div>
 
@@ -464,17 +468,77 @@
                     </div>
                 </div>
 
-                <!-- Pane 5: Settings & Staff PIN -->
+                <!-- Pane 5: Centralized App Fleet Manager -->
+                <div class="staff-pane" data-staff-pane="apps" style="display:none">
+                    <div class="staff-subcard">
+                        <div class="staff-screen-head">
+                            <div>
+                                <div class="admin-modal-title">التثبيت والتحديث المركزي لتطبيقات الشاشات (بدون حساب Google لكل شاشة)</div>
+                                <p class="staff-section-note" id="fleetSummaryText">إدارة موحدة لتطبيقات التلفاز (MAQAM TV وYouTube وShahid وNetflix وPrime وApple TV وAirScreen) عبر الشبكة الداخلية.</p>
+                            </div>
+                            <span id="fleetAdbBadge" class="staff-tv-pill">جارٍ الفحص...</span>
+                        </div>
+                        <div class="staff-fleet-toolbar">
+                            <input id="fleetGoldenIpInput" type="text" dir="ltr" placeholder="IP الشاشة المرجعية في الإدارة (مثال: 192.168.1.137)">
+                            <button id="fleetSaveGoldenBtn" type="button" class="admin-btn secondary">حفظ IP المرجعية</button>
+                            <button id="fleetCheckUpdatesBtn" type="button" class="admin-btn"><i class="fas fa-sync-alt"></i> فحص التحديثات والمرجعية</button>
+                            <button id="fleetFetchGithubBtn" type="button" class="admin-btn secondary"><i class="fab fa-github"></i> جلب أحدث MAQAM TV</button>
+                        </div>
+                        <div id="fleetGithubStatus" class="staff-section-note" style="margin-top:6px"></div>
+                    </div>
+
+                    <div id="fleetRolloutJobBox" class="staff-subcard" style="display:none;margin-top:12px">
+                        <div class="staff-screen-head">
+                            <div class="admin-modal-title" id="fleetJobTitle">تقدّم التوزيع على الشاشات</div>
+                            <span id="fleetJobStats" class="staff-tv-pill is-online">0 / 0</span>
+                        </div>
+                        <div class="mob-media-progress" style="margin:8px 0">
+                            <div class="mob-media-track">
+                                <div id="fleetJobBar" class="mob-media-bar"></div>
+                            </div>
+                            <span id="fleetJobPct" class="mob-media-pct">0%</span>
+                        </div>
+                        <div id="fleetJobResults" class="fleet-job-results"></div>
+                    </div>
+
+                    <input id="fleetAppFileInput" type="file" accept=".apk,.apks,.xapk,.zip,application/vnd.android.package-archive" style="display:none">
+                    <div id="fleetAppsGrid" class="fleet-apps-grid" style="margin-top:12px"></div>
+                </div>
+
+                <!-- Pane 6: Settings & Staff PIN -->
                 <div class="staff-pane" data-staff-pane="settings" style="display:none">
                     <div class="staff-settings-grid">
                         <div class="staff-subcard">
-                            <div class="admin-modal-title">معلومات الفندق والواي فاي (تظهر لجميع الشاشات والجوال)</div>
-                            <label class="staff-field"><span>اسم شبكة الواي فاي (SSID)</span><input id="setWifiName" type="text"></label>
+                            <div class="admin-modal-title">معلومات الفندق والواي فاي والمدينة</div>
+                            <label class="staff-field"><span>اسم الفندق (عربي)</span><input id="setHotelNameAr" type="text"></label>
+                            <label class="staff-field"><span>اسم الفندق (إنجليزي)</span><input id="setHotelNameEn" type="text" dir="ltr"></label>
+                            <label class="staff-field"><span>اسم الشبكة (Wi-Fi SSID)</span><input id="setWifiName" type="text"></label>
                             <label class="staff-field"><span>كلمة مرور الواي فاي</span><input id="setWifiPass" type="text"></label>
                             <label class="staff-field"><span>تحويلة الاستقبال</span><input id="setReceptionExt" type="text"></label>
                             <label class="staff-field"><span>مواعيد الإفطار</span><input id="setBreakfast" type="text"></label>
                             <label class="staff-field"><span>موعد المغادرة</span><input id="setCheckout" type="text"></label>
+                            <label class="staff-field"><span>مدينة العرض (عربي)</span><input id="setCityNameAr" type="text"></label>
+                            <label class="staff-field"><span>مدينة العرض (إنجليزي)</span><input id="setCityNameEn" type="text" dir="ltr"></label>
+                            <div class="staff-city-presets">
+                                <span class="staff-section-note">تعبئة سريعة للمدينة والصلاة:</span>
+                                <button type="button" class="tab-btn" data-city-preset="Jeddah|Saudi Arabia|21.5433|39.1728|جدة - حي النزهة|Jeddah - Al-Nuzha">جدة</button>
+                                <button type="button" class="tab-btn" data-city-preset="Makkah|Saudi Arabia|21.3891|39.8579|مكة المكرمة|Makkah">مكة</button>
+                                <button type="button" class="tab-btn" data-city-preset="Madinah|Saudi Arabia|24.5247|39.5692|المدينة المنورة|Madinah">المدينة</button>
+                                <button type="button" class="tab-btn" data-city-preset="Riyadh|Saudi Arabia|24.7136|46.6753|الرياض|Riyadh">الرياض</button>
+                                <button type="button" class="tab-btn" data-city-preset="Dammam|Saudi Arabia|26.4207|50.0888|الدمام - الشرقية|Dammam">الدمام</button>
+                                <button type="button" class="tab-btn" data-city-preset="Abha|Saudi Arabia|18.2164|42.5053|أبها|Abha">أبها</button>
+                            </div>
+                            <div class="staff-geo-row">
+                                <label class="staff-field"><span>مدينة الصلاة (Aladhan)</span><input id="setPrayerCity" type="text" dir="ltr"></label>
+                                <label class="staff-field"><span>خط العرض (lat)</span><input id="setLat" type="text" dir="ltr"></label>
+                                <label class="staff-field"><span>خط الطول (lon)</span><input id="setLon" type="text" dir="ltr"></label>
+                            </div>
                             <label class="staff-field"><span>رابط قائمة القنوات الإضافية (M3U URL اختياري)</span><input id="setIptvM3u" type="url" dir="ltr" placeholder="اتركه فارغاً لاستخدام القائمة الافتراضية المخزنة بالسيرفر"></label>
+                            <label class="staff-check-row">
+                                <input id="setAutoClearCheckout" type="checkbox">
+                                <span>مسح جلسات YouTube وShahid وPrime تلقائياً عبر ADB عند تسجيل مغادرة النزيل</span>
+                            </label>
+                            <label class="staff-field"><span>تغيير رمز الفني في شاشات التلفاز (اتركه فارغاً للإبقاء على الحالي)</span><input id="setTechPin" type="password" inputmode="numeric" placeholder="الرمز الافتراضي 2026"></label>
                             <button id="saveSettingsBtn" type="button" class="admin-btn">حفظ الإعدادات</button>
                             <div id="settingsSaveStatus" class="admin-status"></div>
                         </div>
@@ -485,17 +549,39 @@
                             <label class="staff-field"><span>الرمز الجديد (4 أرقام فأكثر)</span><input id="pinNewInput" type="password" inputmode="numeric"></label>
                             <button id="changePinBtn" type="button" class="admin-btn">تحديث الرمز السري</button>
                             <div id="pinChangeStatus" class="admin-status"></div>
+
+                            <div class="admin-modal-title" style="margin-top:18px">شعار الفندق المخصص (يظهر أعلى وأسفل جميع الشاشات)</div>
+                            <div class="staff-logo-box">
+                                <img id="staffLogoPreview" src="assets/maqam-emblem.svg" alt="Hotel Logo">
+                                <div class="staff-ch1-actions">
+                                    <input id="hotelLogoInput" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml" style="display:none">
+                                    <button id="hotelLogoUploadBtn" type="button" class="admin-btn secondary"><i class="fas fa-image"></i> رفع شعار الفندق</button>
+                                    <button id="hotelLogoDeleteBtn" type="button" class="admin-btn danger">استعادة الافتراضي</button>
+                                </div>
+                            </div>
+                            <div id="hotelLogoStatus" class="admin-status"></div>
+
+                            <div class="admin-modal-title" style="margin-top:18px">شرائح شاشات الصالات والممرات (?mode=lobby)</div>
+                            <p class="staff-section-note">أضف عروض الفندق أو ترحيب خاص ليظهر تلقائياً في دورة شاشات اللوبي.</p>
+                            <div class="staff-lobby-add">
+                                <input id="lobbySlideTagInput" type="text" placeholder="الوسم (مثال: عرض المطعم)">
+                                <input id="lobbySlideTitleInput" type="text" placeholder="عنوان الشريحة">
+                                <input id="lobbySlideBodyInput" type="text" placeholder="وصف مختصر يظهر للضيوف">
+                                <button id="lobbySlideAddBtn" type="button" class="admin-btn">+ إضافة شريحة</button>
+                            </div>
+                            <div id="lobbySlidesList" class="staff-lobby-slides-list"></div>
                             <div class="staff-lobby-shortcut">
                                 <a class="preview-pill-link" href="?mode=lobby" target="_blank">معاينة وضع شاشات الصالات الـ 9 (?mode=lobby)</a>
                             </div>
 
-                            <div class="admin-modal-title" style="margin-top:20px">تطبيق التلفزيون المحلي (APK) — تثبيت وتحديث بدون إنترنت</div>
-                            <p class="staff-section-note" id="apkMetaText">النسخة المخزنة بالسيرفر لتثبيت وتحديث الشاشات عبر الشبكة المحلية.</p>
-                            <div class="staff-ch1-actions" style="margin-top:8px">
-                                <a id="apkDownloadLink" class="preview-pill-link" href="/masaken.apk" download="masaken-hotel.apk"><i class="fas fa-download"></i> تحميل مباشر (/masaken.apk)</a>
+                            <div class="admin-modal-title" style="margin-top:18px">النسخ الاحتياطي التلقائي وملف APK</div>
+                            <div class="staff-ch1-actions" style="margin-top:6px">
+                                <button id="backupNowBtn" type="button" class="admin-btn secondary"><i class="fas fa-shield-alt"></i> أخذ نسخة احتياطية الآن</button>
+                                <a id="apkDownloadLink" class="preview-pill-link" href="/masaken.apk" download="masaken-hotel.apk"><i class="fas fa-download"></i> تحميل APK</a>
                                 <input id="apkFileInput" type="file" accept=".apk,application/vnd.android.package-archive" style="display:none">
-                                <button id="apkUploadBtn" type="button" class="admin-btn secondary"><i class="fas fa-upload"></i> رفع نسخة APK للسيرفر</button>
+                                <button id="apkUploadBtn" type="button" class="admin-btn secondary"><i class="fas fa-upload"></i> رفع APK</button>
                             </div>
+                            <p class="staff-section-note" id="apkMetaText" style="margin-top:6px">النسخة المخزنة بالسيرفر لتثبيت وتحديث الشاشات عبر الشبكة المحلية.</p>
                             <div id="apkProgressWrap" class="mob-media-progress" style="display:none;margin-top:8px">
                                 <div class="mob-media-track">
                                     <div id="apkProgressBar" class="mob-media-bar"></div>
@@ -503,6 +589,7 @@
                                 <span id="apkProgressText" class="mob-media-pct">0%</span>
                             </div>
                             <div id="apkUploadStatus" class="admin-status"></div>
+                            <div id="backupListBox" class="staff-backup-list"></div>
                         </div>
                     </div>
                 </div>
@@ -554,15 +641,15 @@
         </div>
     </div>
 
-    <script defer src="js/config.js?v=41"></script>
-    <script defer src="js/i18n.js?v=41"></script>
-    <script defer src="js/supabase-client.js?v=41"></script>
-    <script defer src="js/webrtc-cast.js?v=41"></script>
-    <script defer src="js/widgets.js?v=41"></script>
-    <script defer src="js/portal.js?v=41"></script>
-    <script defer src="js/mobile-portal.js?v=41"></script>
-    <script defer src="js/lobby.js?v=41"></script>
-    <script defer src="js/staff.js?v=41"></script>
-    <script defer src="js/main.js?v=41"></script>
+    <script defer src="js/config.js?v=42"></script>
+    <script defer src="js/i18n.js?v=42"></script>
+    <script defer src="js/supabase-client.js?v=42"></script>
+    <script defer src="js/webrtc-cast.js?v=42"></script>
+    <script defer src="js/widgets.js?v=42"></script>
+    <script defer src="js/portal.js?v=42"></script>
+    <script defer src="js/mobile-portal.js?v=42"></script>
+    <script defer src="js/lobby.js?v=42"></script>
+    <script defer src="js/staff.js?v=42"></script>
+    <script defer src="js/main.js?v=42"></script>
 </body>
 </html>
