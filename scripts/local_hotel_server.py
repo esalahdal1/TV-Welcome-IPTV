@@ -873,9 +873,10 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
         super().do_HEAD()
 
     def get_client_ip(self) -> str:
-        fwd = (self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        if fwd and fwd != "127.0.0.1":
-            return fwd[:45]
+        if self.client_address[0] in ("127.0.0.1", "::1"):
+            fwd = (self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            if fwd and fwd not in ("127.0.0.1", "::1"):
+                return fwd[:45]
         return str(self.client_address[0] or "unknown")[:45]
 
     def send_json(self, code: int, payload) -> None:
@@ -934,6 +935,19 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                 live_sim = dict(tv_screens.get(f"sim-{clean_room}") or {})
             bound_real = str(live_room.get("device_id") or reg.get("device_id") or "").strip()
             if bound_real and clean_dev == bound_real:
+                return True
+            req_ip = self.get_client_ip()
+            bound_peer = str(
+                live_room.get("peer_ip") or reg.get("peer_ip") or live_room.get("ip") or reg.get("ip") or ""
+            ).strip()
+            bound_plat = str(live_room.get("platform") or reg.get("platform") or "").strip()
+            if (
+                bound_plat == "android_tv"
+                and clean_dev.startswith("atv-")
+                and bound_peer
+                and req_ip not in ("", "127.0.0.1", "::1", "unknown")
+                and req_ip == bound_peer
+            ):
                 return True
             bound_sim = str(live_sim.get("device_id") or "").strip()
             if bound_sim and clean_dev == bound_sim and not bound_real:
@@ -2067,8 +2081,8 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             platform = str(body.get("platform") or "web").strip()[:24]
             dev_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(body.get("device_id") or ""))[:32]
             reported_ip = str(body.get("local_ip") or "").strip()[:45]
-            fwd_ip = (self.headers.get("X-Real-IP") or self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-            client_ip = reported_ip or (fwd_ip if fwd_ip and fwd_ip != "127.0.0.1" else self.client_address[0])
+            peer_ip = self.get_client_ip()
+            client_ip = reported_ip or peer_ip
             raw_apps = body.get("installed_apps")
             cleaned_apps = {}
             if isinstance(raw_apps, dict):
@@ -2092,25 +2106,47 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
             now_ts = time.time()
             now_str = now_iso()
             persist_needed = False
+            removed_sids = []
             with tv_screens_lock:
                 prev = tv_screens.get(screen_id) or {}
                 prev_dev = str(prev.get("device_id") or "").strip()
-                # Protect registered physical Android TVs from being spoofed/overwritten
+                # Protect active physical Android TVs from rogue spoofing while allowing
+                # legitimate app reinstalls (same non-loopback LAN IP) or offline swaps (> TTL)
                 if prev.get("platform") == "android_tv":
                     if platform != "android_tv":
                         self.send_json(200, {"ok": True, "screen_id": screen_id, "commands": []})
                         return
                     if prev_dev and dev_id and prev_dev != dev_id:
-                        self.send_json(200, {"ok": True, "screen_id": screen_id, "commands": []})
-                        return
+                        prev_peer = str(prev.get("peer_ip") or prev.get("ip") or "").strip()
+                        is_lan_peer = peer_ip not in ("", "127.0.0.1", "::1", "unknown")
+                        same_lan_tv_ip = is_lan_peer and bool(prev_peer) and (peer_ip == prev_peer)
+                        prev_offline = (now_ts - float(prev.get("last_seen_ts") or 0)) > ONLINE_TTL_SEC
+                        if not same_lan_tv_ip and not prev_offline:
+                            self.send_json(200, {"ok": True, "screen_id": screen_id, "commands": []})
+                            return
+
+                if platform != "simulator" and dev_id and not screen_id.startswith("unassigned-"):
+                    for other_sid in list(tv_screens.keys()):
+                        if other_sid == screen_id or other_sid.startswith("sim-"):
+                            continue
+                        other_rec = tv_screens.get(other_sid) or {}
+                        if other_sid == f"unassigned-{dev_id}" or str(other_rec.get("device_id") or "").strip() == dev_id:
+                            tv_screens.pop(other_sid, None)
+                            tv_commands.pop(other_sid, None)
+                            removed_sids.append(other_sid)
+
                 last_saved = float(prev.get("_saved_ts") or 0)
                 final_apps = cleaned_apps if cleaned_apps else (prev.get("installed_apps") or {})
                 apps_changed = bool(cleaned_apps and cleaned_apps != (prev.get("installed_apps") or {}))
+                new_dev = dev_id or prev_dev
                 if platform != "simulator" and (
                     not prev
                     or prev.get("ip") != client_ip
+                    or prev.get("peer_ip") != peer_ip
+                    or prev.get("device_id") != new_dev
                     or prev.get("app_version") != app_version
                     or apps_changed
+                    or bool(removed_sids)
                     or (now_ts - last_saved) > 60
                 ):
                     persist_needed = True
@@ -2122,8 +2158,9 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                     "screen_state": screen_state,
                     "app_version": app_version,
                     "platform": platform,
-                    "device_id": dev_id or prev_dev,
+                    "device_id": new_dev,
                     "ip": client_ip,
+                    "peer_ip": peer_ip,
                     "installed_apps": final_apps,
                     "last_seen": now_str,
                     "last_seen_ts": now_ts,
@@ -2136,6 +2173,8 @@ class HotelRequestHandler(http.server.SimpleHTTPRequestHandler):
                 data = load_db()
                 if persist_needed:
                     reg = data.setdefault("screens_registry", {})
+                    for rsid in removed_sids:
+                        reg.pop(rsid, None)
                     reg[screen_id] = {k: v for k, v in rec.items() if not k.startswith("_")}
                     save_db(data)
                 hs = dict(data.get("hotel_settings") or DEFAULT_SETTINGS)

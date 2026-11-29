@@ -1,4 +1,4 @@
-const CACHE_NAME = 'maqam-tvip-v18';
+const CACHE_NAME = 'maqam-tvip-v19';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -14,7 +14,7 @@ const CORE_ASSETS = [
   './js/supabase-client.js?v=43',
   './js/webrtc-cast.js?v=43',
   './js/widgets.js?v=43',
-  './js/portal.js?v=43',
+  './js/portal.js?v=44',
   './js/mobile-portal.js?v=43',
   './js/lobby.js?v=43',
   './js/staff.js?v=43',

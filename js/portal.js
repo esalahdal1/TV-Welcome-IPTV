@@ -245,8 +245,13 @@
         } catch (e2) { }
 
         if (profile && profile.cast_pin && /^\d{4}$/.test(String(profile.cast_pin).trim())) {
-            state.roomPin = String(profile.cast_pin).trim();
+            var nextPin = String(profile.cast_pin).trim();
+            var pinChanged = (nextPin !== state.roomPin);
+            state.roomPin = nextPin;
             try { global.localStorage.setItem('ROOM_CAST_PIN_' + cfg.ROOM, state.roomPin); } catch (e3) { }
+            if (pinChanged && TVApp.webrtcCast && state.castMode !== 'webrtc') {
+                startCastReceiver();
+            }
         } else if (profile === null) {
             await db.syncTvPin(cfg.ROOM, state.roomPin, screenDevId);
         }
